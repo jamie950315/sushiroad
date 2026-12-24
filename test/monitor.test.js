@@ -384,3 +384,93 @@ test('guest monitors cannot enable auto-reserve', { concurrency: false }, async 
   }, { Authorization: `Bearer ${'a'.repeat(43)}` });
   assert.equal(created.status, 403);
 });
+
+// ===== Auto-ticket (立即前往 / newticket) =====
+const { _setDeviceForTest } = require('../server');
+
+function addAccountSession(sessionId, email, customerId) {
+  sessions.set(sessionStorageKey(sessionId), { basicAuth: 'test', email, customerId, expiresAt: Date.now() + 60000 });
+}
+
+// Store with no queue and a near target so the "go now" branch fires immediately.
+function goNowMock({ newticket, store } = {}) {
+  const base = { id: 777, name: '抽號店', wait: 0, storeStatus: 'OPEN', ...(store || {}) };
+  monitorStoreCache.stores = null; monitorStoreCache.fetchedAt = 0; monitorStoreCache.inFlight = null;
+  const api = { payloads: [], posts: [], open: [], cancels: [] };
+  global.fetch = async (url, options = {}) => {
+    const u = String(url);
+    const json = (d, s = 200) => new Response(JSON.stringify(d), { status: s });
+    if (u === 'https://ntfy.sh') { api.payloads.push(JSON.parse(options.body)); return new Response('', { status: 200 }); }
+    if (u.includes('/info/storelist')) return json([base]);
+    if (u.includes('/remote/newticket')) {
+      const body = JSON.parse(options.body); api.posts.push(body);
+      const r = (newticket || (() => ({ data: { ticketId: 563829370, number: '496', queueDate: '20261224', queueTime: '202407', wait: 50, status: 'WAITING' } })))(body, api);
+      return json(r.data, r.status || 200);
+    }
+    if (u.includes('/remote/opentickets')) {
+      const guid = new URL(u).searchParams.get('guid');
+      return json({ TICKETS: api.open.filter(t => t._guid === guid).map(t => ({ TICKET_DETAIL: t })) });
+    }
+    if (u.includes('/remote/cancel')) { api.cancels.push(JSON.parse(options.body)); return json({ status: 'SUCCESS' }); }
+    throw new Error('Unexpected fetch: ' + u);
+  };
+  return api;
+}
+
+async function createTicketMonitor(sessionId, api, extra = {}) {
+  addAccountSession(sessionId, `${sessionId}@example.com`, '5577963');
+  _setDeviceForTest({ deviceId: 'dev-test', fcmToken: 'tok-test', updatedAt: null });
+  const d = new Date(Date.now() + 3 * 60000);
+  const created = await request('POST', '/api/monitor', {
+    sessionId, storeid: 777, storeName: '抽號店',
+    targetDate: d.toLocaleDateString('en-CA', { timeZone: 'Asia/Taipei' }),
+    targetTime: d.toLocaleTimeString('en-GB', { timeZone: 'Asia/Taipei', hour: '2-digit', minute: '2-digit', hour12: false }),
+    ntfyTopic: 'tk-test', autoReserve: false, autoTicket: true, ...extra,
+  });
+  assert.equal(created.status, 200);
+  assert.equal(created.body.autoTicket, true);
+  await new Promise(r => setTimeout(r, 60));
+  return created.body.monitorId;
+}
+
+test('auto-ticket takes a go-now ticket at the optimal moment and sends the check-in code', { concurrency: false }, async () => {
+  const api = goNowMock();
+  const id = await createTicketMonitor('tk-ok', api);
+  const m = monitors.get(id);
+  assert.equal(api.posts.length, 1);
+  assert.equal(api.posts[0].googleregistrationid, 'tok-test');
+  assert.equal(api.posts[0].deviceId, 'dev-test');
+  assert.equal(api.posts[0].customerid, '5577963');
+  assert.equal(api.posts[0].storeid, 777);
+  assert.equal(m.status, 'ticketed');
+  assert.equal(m.ticket.ticketNo, '496');
+  assert.equal(m.ticket.checkinCode, '9370');
+  assert.match(api.payloads.at(-1).title, /已自動抽號/);
+  assert.match(api.payloads.at(-1).message, /9370/);
+  await removeMonitor(id);
+});
+
+test('a go-now ticket whose response was lost is recovered without taking a second', { concurrency: false }, async () => {
+  const api = goNowMock({ newticket: (body, a) => {
+    a.open.push({ _guid: body.guid, ticketId: 111222333, number: '77', queueDate: '20261224', queueTime: '120000', wait: 30, status: 'WAITING', storeId: '777' });
+    throw new Error('timeout');
+  }});
+  const id = await createTicketMonitor('tk-lost', api);
+  assert.equal(monitors.get(id).status, 'monitoring');
+  // next poll recovers via opentickets(guid)
+  await request('PATCH', `/api/monitor/${id}`, { sessionId: 'tk-lost', autoTicket: true });
+  await new Promise(r => setTimeout(r, 60));
+  const m = monitors.get(id);
+  assert.equal(m.status, 'ticketed');
+  assert.equal(m.ticket.checkinCode, '2333');
+  assert.equal(api.posts.length, 1);
+  await removeMonitor(id);
+});
+
+test('guest monitors cannot enable auto-ticket', { concurrency: false }, async () => {
+  mockExternalFetch(200);
+  const created = await request('POST', '/api/monitor', {
+    storeid: 123, storeName: '測試店', ...futureTarget(), ntfyTopic: 'g-tk', autoTicket: true,
+  }, { Authorization: `Bearer ${'b'.repeat(43)}` });
+  assert.equal(created.status, 403);
+});

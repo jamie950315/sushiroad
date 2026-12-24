@@ -7,7 +7,8 @@ A web-based reservation and wait-time monitoring tool for **Sushiro Taiwan (壽�
 - **Store Browser** — Browse all 56 Taiwan Sushiro locations with real-time queue status, geolocation-based distance sorting (auto-saved), and search
 - **Smart Reservation** — Input your desired dining time; the system checks for available slots within ±15 minutes and lets you pick, or falls back to monitoring mode
 - **Wait-Time Monitoring** — When no reservation slot is available, monitors the store's queue in real-time and sends a push notification via [ntfy.sh](https://ntfy.sh) when it's the optimal time to take a ticket in the app
-- **Automatic Reservation While Monitoring** — For logged-in accounts, each monitor also watches for released reservation slots and books the closest one inside your early/late window, then sends the check-in code via ntfy.sh. It can be switched on or off per monitor
+- **Automatic Go-Now Ticket (立即前往)** — For logged-in accounts, when a monitor reaches the optimal moment it takes a live-queue ticket for you automatically and pushes the ticket number and check-in code via ntfy.sh. The server obtains the required FCM registration id itself (no phone or emulator needed)
+- **Automatic Reservation While Monitoring** — For logged-in accounts, each monitor also watches for released reservation slots and books the closest one inside your early/late window, then sends the check-in code via ntfy.sh. Both auto features can be switched on or off per monitor
 - **Explicit Date and Time** — Select the intended dining date and time; past targets and targets sooner than the current queue are rejected instead of being silently moved to tomorrow
 - **Cross-Device Account Sync** — Active reservations, monitors, and user settings are tied to the logged-in Sushiro account, so another device signed into the same account can view, cancel, and reuse the same configuration
 - **Shared Monitor Polling** — Active monitors share one store-list fetch per 30 seconds to reduce external API traffic
@@ -150,8 +151,8 @@ Runtime account data is stored server-side in `data/sushiroad.db.json` by defaul
 
 ## Limitations
 
-- **"Go Now" (立即前往)** ticket creation via `/remote/newticket` requires a hidden device registration flow embedded in the Flutter app's compiled Dart code (BoringSSL with stripped symbols). This endpoint cannot be called from outside the app. The web service uses `newreservation` instead.
-- Reservations book a specific time slot (earliest usually 60-90 min away), unlike "Go Now" which joins the live queue immediately.
+- Reservations book a specific time slot (earliest usually 60-90 min away), unlike "Go Now" which joins the live queue immediately. SushiRoad now supports both: automatic reservation for future slots, and automatic "Go Now" ticketing at the optimal moment.
+- "Go Now" auto-ticketing needs a logged-in account. The server fetches the FCM registration id the app's `/remote/newticket` requires via `fcm-push-receiver`; the legacy `push-receiver` endpoint was removed by Google on 2024-06-20 and no longer works.
 
 ## License
 

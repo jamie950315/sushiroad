@@ -17,7 +17,15 @@ const SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 const MAX_MONITORS_PER_SESSION = 3;
 const MAX_MONITOR_LOGS = 100;
 const MAX_RESERVE_REJECTIONS = 3;
-const DONE_MONITOR_STATUSES = ['notified', 'reserved', 'failed', 'cancelled'];
+const DONE_MONITOR_STATUSES = ['notified', 'reserved', 'ticketed', 'failed', 'cancelled'];
+const MAX_TICKET_REJECTIONS = 3;
+// Firebase config for the Sushiro TW app, from its decompiled strings.xml.
+// Used only to obtain an FCM registration id that /remote/newticket requires.
+const FIREBASE_CONFIG = {
+  apiKey: 'AIzaSyB9ozYrFRDa4z69FYSsTbV6AAHN85dleKw',
+  appId: '1:1097003596703:android:80830642f01880a2',
+  projectId: 'taiwan-sushipass-sushiro',
+};
 const MONITOR_STORE_CACHE_MS = 30000;
 const DB_PATH = process.env.SUSHIROAD_DB || path.join(__dirname, 'data', 'sushiroad.db.json');
 
@@ -65,7 +73,7 @@ const monitorStoreCache = {
 
 // --- Lightweight file DB ---
 function createEmptyDb() {
-  return { version: 3, sessions: {}, monitors: {}, reservations: {}, settings: {} };
+  return { version: 3, sessions: {}, monitors: {}, reservations: {}, settings: {}, device: null };
 }
 
 function loadDb() {
@@ -78,6 +86,7 @@ function loadDb() {
       monitors: parsed.monitors && typeof parsed.monitors === 'object' ? parsed.monitors : {},
       reservations: parsed.reservations && typeof parsed.reservations === 'object' ? parsed.reservations : {},
       settings: parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : {},
+      device: parsed.device && typeof parsed.device === 'object' ? parsed.device : null,
     };
   } catch (err) {
     console.error(`Failed to load DB: ${err.message}`);
@@ -215,6 +224,7 @@ function persistMonitor(m) {
     'ownerType', 'ownerId', 'earlyWindow', 'lateWindow', 'pollInterval', 'targetAt',
     'status', 'lastWait', 'createdAt', 'logs',
     'autoReserve', 'declinedSlots', 'pendingReservation', 'reserveRejections', 'reservation',
+    'autoTicket', 'pendingTicket', 'ticket', 'ticketRejections',
   ];
   db.monitors[m.monitorId] = Object.fromEntries(fields.map(field => [field, m[field]]));
   saveDb();
@@ -791,7 +801,7 @@ app.post('/api/ticket/cancel', async (req, res) => {
 
 app.post('/api/monitor', async (req, res) => {
   try {
-    const { storeid, storeName, adult = 2, child = 0, targetDate, targetTime, ntfyTopic, pollInterval = 60, earlyWindow = 10, lateWindow = 5, autoReserve = false, declinedSlots = [], sessionId } = req.body;
+    const { storeid, storeName, adult = 2, child = 0, targetDate, targetTime, ntfyTopic, pollInterval = 60, earlyWindow = 10, lateWindow = 5, autoReserve = false, declinedSlots = [], autoTicket = false, sessionId } = req.body;
     const owner = getMonitorOwner(req, sessionId);
     if (owner.error) return res.status(owner.error).json({ error: owner.message });
     if (owner.ownerType === 'guest' && !checkGuestMonitorRate(req.ip)) {
@@ -815,6 +825,8 @@ app.post('/api/monitor', async (req, res) => {
 
     if (typeof autoReserve !== 'boolean') return res.status(400).json({ error: 'invalid autoReserve' });
     if (autoReserve && owner.ownerType !== 'account') return res.status(403).json({ error: '自動訂位需要登入壽司郎帳號' });
+    if (typeof autoTicket !== 'boolean') return res.status(400).json({ error: 'invalid autoTicket' });
+    if (autoTicket && owner.ownerType !== 'account') return res.status(403).json({ error: '自動抽號需要登入壽司郎帳號' });
     if (!Array.isArray(declinedSlots) || declinedSlots.length > 10 || !declinedSlots.every(t => typeof t === 'string' && /^\d{6}$/.test(t))) {
       return res.status(400).json({ error: 'invalid declinedSlots' });
     }
@@ -862,6 +874,10 @@ app.post('/api/monitor', async (req, res) => {
       pendingReservation: null,
       reserveRejections: 0,
       reservation: null,
+      autoTicket,
+      pendingTicket: null,
+      ticket: null,
+      ticketRejections: 0,
       isRunning: false,
       createdAt: new Date().toISOString(),
       logs: [],
@@ -875,7 +891,7 @@ app.post('/api/monitor', async (req, res) => {
     try {
       await sendNtfyNotification(monitor.ntfyTopic, {
         title: `壽司郎 ${monitor.storeName || `店號 ${monitor.storeid}`} - 監控已啟動`,
-        message: `📡 監控已成功啟動\n⏱️ 目標時間 ${monitor.targetDate} ${monitor.targetTime}\n${monitor.autoReserve ? '🤖 自動訂位：開啟\n' : ''}🆔 監控 ID ${monitor.monitorId}\n🔔 Topic: ${monitor.ntfyTopic}`,
+        message: `📡 監控已成功啟動\n⏱️ 目標時間 ${monitor.targetDate} ${monitor.targetTime}\n${monitor.autoReserve ? '🤖 自動訂位：開啟\n' : ''}${monitor.autoTicket ? '🎟️ 自動抽號(立即前往)：開啟\n' : ''}🆔 監控 ID ${monitor.monitorId}\n🔔 Topic: ${monitor.ntfyTopic}`,
         priority: 3,
         tags: ['sushi', 'satellite'],
       });
@@ -887,7 +903,7 @@ app.post('/api/monitor', async (req, res) => {
     persistMonitor(monitor);
     checkAndNotify(monitorId);
 
-    res.json({ monitorId, status: 'waiting', ntfyTopic: monitor.ntfyTopic, startNotificationSent, autoReserve: monitor.autoReserve });
+    res.json({ monitorId, status: 'waiting', ntfyTopic: monitor.ntfyTopic, startNotificationSent, autoReserve: monitor.autoReserve, autoTicket: monitor.autoTicket });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -914,14 +930,16 @@ app.patch('/api/monitor/:id', (req, res) => {
   if (owner.error) return res.status(owner.error).json({ error: owner.message });
   if (!monitorBelongsTo(m, owner)) return res.status(404).json({ error: 'Not found' });
   const autoReserve = req.body?.autoReserve;
-  if (typeof autoReserve !== 'boolean') return res.status(400).json({ error: 'invalid autoReserve' });
-  if (autoReserve && owner.ownerType !== 'account') return res.status(403).json({ error: '自動訂位需要登入壽司郎帳號' });
+  const autoTicket = req.body?.autoTicket;
+  if (autoReserve === undefined && autoTicket === undefined) return res.status(400).json({ error: 'autoReserve or autoTicket required' });
+  if (autoReserve !== undefined && typeof autoReserve !== 'boolean') return res.status(400).json({ error: 'invalid autoReserve' });
+  if (autoTicket !== undefined && typeof autoTicket !== 'boolean') return res.status(400).json({ error: 'invalid autoTicket' });
+  if (((autoReserve === true) || (autoTicket === true)) && owner.ownerType !== 'account') return res.status(403).json({ error: '自動功能需要登入壽司郎帳號' });
   if (DONE_MONITOR_STATUSES.includes(m.status)) return res.status(409).json({ error: '監控已結束' });
-  m.autoReserve = autoReserve;
-  m.reserveRejections = 0;
-  monitorLog(m, autoReserve ? '已開啟自動訂位' : '已關閉自動訂位');
+  if (autoReserve !== undefined) { m.autoReserve = autoReserve; m.reserveRejections = 0; monitorLog(m, autoReserve ? '已開啟自動訂位' : '已關閉自動訂位'); }
+  if (autoTicket !== undefined) { m.autoTicket = autoTicket; m.ticketRejections = 0; monitorLog(m, autoTicket ? '已開啟自動抽號' : '已關閉自動抽號'); }
   persistMonitor(m);
-  if (autoReserve) checkAndNotify(m.monitorId);
+  if (m.autoReserve || m.autoTicket) checkAndNotify(m.monitorId);
   res.json(safeMonitor(m));
 });
 
@@ -1099,6 +1117,126 @@ async function tryAutoReserve(m) {
   return false;
 }
 
+
+// --- Go-now ticket (立即前往 / /remote/newticket) ---
+// The app sends a persistent deviceId plus an FCM registration id. There is no
+// separate device-registration endpoint and no Play Integrity/App Check, so one
+// server-side FCM token (obtained without the app) is accepted by newticket.
+let deviceCredentialPromise = null;
+async function getDeviceCredential(forceToken = false) {
+  if (!db.device?.deviceId) {
+    db.device = { deviceId: uuidv4(), fcmToken: null, updatedAt: null };
+    saveDb();
+  }
+  if (db.device.fcmToken && !forceToken) return { deviceId: db.device.deviceId, fcmToken: db.device.fcmToken };
+  if (!deviceCredentialPromise) {
+    deviceCredentialPromise = (async () => {
+      const { register } = await import('fcm-push-receiver');
+      const cred = await register({ firebase: FIREBASE_CONFIG, vapidKey: '' });
+      if (!cred?.fcm?.token) throw new Error('FCM registration returned no token');
+      db.device.fcmToken = cred.fcm.token;
+      db.device.updatedAt = new Date().toISOString();
+      saveDb();
+      return { deviceId: db.device.deviceId, fcmToken: db.device.fcmToken };
+    })().finally(() => { deviceCredentialPromise = null; });
+  }
+  return deviceCredentialPromise;
+}
+
+function normalizeGoNowTicket(detail, guid, storeid) {
+  if (!detail?.ticketId) return null;
+  return {
+    ticketId: detail.ticketId,
+    ticketNo: detail.number ?? detail.ticketNo ?? '',
+    checkinCode: String(detail.ticketId).slice(-4),
+    wait: detail.wait,
+    status: detail.status || 'WAITING',
+    storeid,
+    date: detail.queueDate || '',
+    time: detail.queueTime || detail.start || '',
+    guid,
+  };
+}
+
+async function findGoNowTicket(guid, storeid) {
+  const ot = await sushiroFetch(`/remote/opentickets?guid=${guid}&region=${REGION}`);
+  const list = Array.isArray(ot.data?.TICKETS) ? ot.data.TICKETS : [];
+  const found = list.map(x => x.TICKET_DETAIL || x).find(x => String(x.storeId || x.storeid) === String(storeid));
+  return found ? normalizeGoNowTicket(found, guid, storeid) : null;
+}
+
+async function completeAutoTicket(m, ticket) {
+  clearInterval(m.intervalId);
+  m.status = 'ticketed';
+  m.ticket = ticket;
+  m.pendingTicket = null;
+  monitorLog(m, `自動抽號成功：號碼 ${ticket.ticketNo}，報到代碼 ${ticket.checkinCode}，等候約 ${ticket.wait ?? '?'} 分`);
+  // Save before notifying so a restart can never take a second ticket.
+  if (monitors.has(m.monitorId)) persistMonitor(m);
+  await notifyMonitor(m, {
+    title: `壽司郎 ${m.storeName} - 已自動抽號！`,
+    message: `🎟️ ${m.storeName}\n🔢 號碼 ${ticket.ticketNo}\n🔑 報到代碼 ${ticket.checkinCode}\n⏱️ 預估等候 ${ticket.wait ?? '?'} 分\n👥 ${m.adult}大${m.child}小\n\n叫號前請抵達店內帶位台輸入報到代碼。如不前往，請到「紀錄」頁取消。`,
+    priority: 5,
+    tags: ['sushi', 'ticket'],
+  });
+}
+
+async function stopAutoTicket(m, reason) {
+  m.autoTicket = false;
+  monitorLog(m, `自動抽號已停止：${reason}`);
+  await notifyMonitor(m, {
+    title: `壽司郎 ${m.storeName} - 自動抽號已停止`,
+    message: `⚠️ ${reason}\n📡 等候時間監控仍會繼續。排除問題後，可在監控頁重新開啟自動抽號。`,
+    priority: 4,
+    tags: ['sushi', 'warning'],
+  });
+}
+
+// Takes a live-queue ticket now. Returns true once the monitor holds a ticket.
+async function takeAutoTicket(m) {
+  const auth = getAccountAuth(m.ownerId);
+  const customerid = auth?.session?.customerId;
+  if (!customerid) { await stopAutoTicket(m, '帳號已登出，請重新登入'); return false; }
+
+  // A previous attempt may have taken a ticket even though its response was lost.
+  if (m.pendingTicket) {
+    const existing = await findGoNowTicket(m.pendingTicket.guid, m.storeid);
+    if (existing) { await completeAutoTicket(m, existing); return true; }
+    m.pendingTicket = null;
+  }
+
+  let dev;
+  try {
+    dev = await getDeviceCredential();
+  } catch (err) {
+    monitorLog(m, `取得推播憑證失敗: ${err.message}`);
+    return false;
+  }
+
+  const guid = uuidv4();
+  m.pendingTicket = { guid, storeid: m.storeid };
+  persistMonitor(m);
+  monitorLog(m, `最佳時機，自動抽號中 (立即前往)`);
+  const result = await sushiroFetch('/remote/newticket', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      storeid: m.storeid, adult: m.adult, child: m.child, tabletype: 'T',
+      guid, region: REGION, customerid, deviceId: dev.deviceId, googleregistrationid: dev.fcmToken,
+    }),
+  });
+  const ticket = normalizeGoNowTicket(result.data?.TICKET_DETAIL || result.data, guid, m.storeid)
+    || await findGoNowTicket(guid, m.storeid);
+  if (ticket) { await completeAutoTicket(m, ticket); return true; }
+
+  m.pendingTicket = null;
+  m.ticketRejections = (m.ticketRejections || 0) + 1;
+  const reason = result.data?.message || result.data?.code || `HTTP ${result.status}`;
+  monitorLog(m, `抽號未成功: ${reason}`);
+  if (m.ticketRejections >= MAX_TICKET_REJECTIONS) await stopAutoTicket(m, `連續 ${MAX_TICKET_REJECTIONS} 次抽號失敗 (${reason})`);
+  return false;
+}
+
 async function checkAndNotify(monitorId) {
   const m = monitors.get(monitorId);
   if (!m || DONE_MONITOR_STATUSES.includes(m.status)) {
@@ -1177,6 +1315,12 @@ async function checkAndNotify(monitorId) {
         notifyMessage = `🍣 ${store.name}\n⏰ 目前等候 ${waitMinutes} 分鐘\n👥 ${m.adult}大${m.child}小\n⏱️ 抽號後約 ${arriveIn} 分鐘入座（目標 ${m.targetDate || ''} ${m.targetTime}）\n\n請立即打開壽司郎 APP 按「立即前往」抽號！`;
         m.logs.push(`[${ts}] 最佳時機！抽號等 ${waitMinutes}分 → 約 ${arriveIn}分後入座`);
       }
+    }
+
+    if (shouldNotify && m.autoTicket) {
+      if (!monitors.has(monitorId) || m.status === 'cancelled') return;
+      if (await takeAutoTicket(m)) return;
+      // Auto-ticket failed but monitoring continues; fall through to notify instead.
     }
 
     if (shouldNotify) {
@@ -1297,4 +1441,5 @@ if (require.main === module) {
 module.exports = {
   app, monitors, sessions, safeMonitor, sendNtfyNotification, SESSION_TTL_MS,
   sessionStorageKey, targetTimestamp, monitorStoreCache,
+  _setDeviceForTest: (device) => { db.device = device; },
 };

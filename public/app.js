@@ -1025,7 +1025,7 @@ async function startMonitoring(targetDate, targetTime, owner = currentMonitorOwn
       pollInterval: getSetting('schedulePoll', 60),
       earlyWindow: Math.max(0, Math.min(30, Number(getSetting('earlyWindow', 10)) || 10)),
       lateWindow: Math.max(0, Math.min(30, Number(getSetting('lateWindow', 5)) || 5)),
-      ...(owner.mode === 'account' ? { sessionId: owner.sessionId, autoReserve: true, declinedSlots } : {}),
+      ...(owner.mode === 'account' ? { sessionId: owner.sessionId, autoReserve: true, autoTicket: true, declinedSlots } : {}),
     }),
   });
   const data = await res.json();
@@ -1039,10 +1039,12 @@ async function startMonitoring(targetDate, targetTime, owner = currentMonitorOwn
     <div class="status-icon">📡</div>
     <div class="status-text">監控已啟動</div>
     <div class="status-subtext">${esc(state.selectedStore.name)} | 目標: ${esc(formatTargetDateTime(targetDate, targetTime))}</div>
-    ${data.autoReserve ? `
+    ${data.autoTicket ? `
+    <div class="status-subtext">🎟️ 自動抽號(立即前往)已開啟：等到最佳時機，系統會直接幫您抽號並回傳報到代碼</div>
+    ${data.autoReserve ? '<div class="status-subtext">🤖 同時監看預約空位：範圍內一有空位就先幫您訂位</div>' : ''}` : (data.autoReserve ? `
     <div class="status-subtext">🤖 自動訂位已開啟：允許提早／遲到範圍內一有空位就直接訂位</div>
     <div class="status-subtext">若一直沒有空位，會在最佳抽號時機透過 ntfy 通知您</div>` : `
-    <div class="status-subtext">系統將監控等候時間，當最佳抽號時機到來時，會透過 ntfy 通知您</div>`}
+    <div class="status-subtext">系統將監控等候時間，當最佳抽號時機到來時，會透過 ntfy 通知您</div>`)}
     <div class="status-subtext">通知 Topic：ntfy.sh/${esc(finalTopic)}</div>
     ${data.startNotificationSent ? '<div class="status-subtext">已發送監控啟動通知</div>' : '<div class="status-subtext warning-text">監控已啟動，但啟動通知暫時無法送達</div>'}
     <div class="status-subtext pulse" style="margin-top:8px">監控 ID: ${esc(data.monitorId)}</div>`;
@@ -1140,8 +1142,8 @@ async function renderMonitor() {
     if (!monitors.length) { $('#monitor-list').innerHTML = '<div class="empty-state">目前沒有進行中的監控</div>'; return; }
     let html = '';
     for (const m of monitors) {
-      const icons = { waiting:'⏳', monitoring:'📡', reserved:'🎉', notified:'🔔', failed:'❌', cancelled:'🚫' };
-      const texts = { waiting:'等待開門', monitoring:'監控中', reserved:'已自動訂位', notified:'已通知', failed:'失敗', cancelled:'已取消' };
+      const icons = { waiting:'⏳', monitoring:'📡', reserved:'🎉', ticketed:'🎟️', notified:'🔔', failed:'❌', cancelled:'🚫' };
+      const texts = { waiting:'等待開門', monitoring:'監控中', reserved:'已自動訂位', ticketed:'已自動抽號', notified:'已通知', failed:'失敗', cancelled:'已取消' };
       const active = m.status === 'monitoring' || m.status === 'waiting';
       const canAutoReserve = active && m._ownerMode === 'account';
       html += `<div class="monitor-card">
@@ -1150,28 +1152,31 @@ async function renderMonitor() {
           <div class="m-stat"><div class="m-stat-value">${esc(m.targetDate ? `${m.targetDate.slice(5)} ${m.targetTime}` : m.targetTime)}</div><div class="m-stat-label">目標日期時間</div></div>
           <div class="m-stat"><div class="m-stat-value">${m.lastWait != null ? m.lastWait+'分' : '--'}</div><div class="m-stat-label">目前等候</div></div>
         </div>
-        ${canAutoReserve ? `<div class="m-topic"><span>自動訂位</span><span class="m-topic-value">${m.autoReserve ? `🤖 開啟（早 ${esc(m.earlyWindow)} 分～晚 ${esc(m.lateWindow)} 分）` : '關閉'}</span></div>` : ''}
+        ${canAutoReserve ? `<div class="m-topic"><span>自動抽號(立即前往)</span><span class="m-topic-value">${m.autoTicket ? '🎟️ 開啟' : '關閉'}</span></div>
+        <div class="m-topic"><span>自動訂位</span><span class="m-topic-value">${m.autoReserve ? `🤖 開啟（早 ${esc(m.earlyWindow)} 分～晚 ${esc(m.lateWindow)} 分）` : '關閉'}</span></div>` : ''}
+        ${m.ticket ? `<div class="m-topic"><span>號碼 ${esc(m.ticket.ticketNo)}｜報到代碼</span><span class="m-topic-value">${esc(m.ticket.checkinCode)}</span></div>
+        <div class="m-updated">預估等候 ${esc(m.ticket.wait)} 分，如不前往請到「紀錄」頁取消</div>` : ''}
         ${m.reservation ? `<div class="m-topic"><span>${esc(m.reservation.time.replace(/(\d{2})(\d{2})\d{2}/, '$1:$2'))} 報到代碼</span><span class="m-topic-value">${esc(m.reservation.checkinCode)}</span></div>
         <div class="m-updated">如需取消預約，請到「紀錄」頁</div>` : ''}
         <div class="m-topic"><span>通知 Topic</span><span class="m-topic-value">ntfy.sh/${esc(m.ntfyTopic || '未提供')}</span></div>
         ${m.logs && m.logs.length ? `<div class="logs" style="margin-top:10px;max-height:100px">${m.logs.slice(-3).map(l=>`<div class="log-entry">${esc(l)}</div>`).join('')}</div>` : ''}
         <div class="m-updated">${new Date().toLocaleTimeString('zh-TW')} 更新</div>
-        <div class="m-actions">${canAutoReserve ? `<button class="btn btn-secondary btn-sm" onclick="setAutoReserve('${escJs(m.monitorId)}',${!m.autoReserve})">${m.autoReserve ? '關閉自動訂位' : '開啟自動訂位'}</button> ` : ''}<button class="btn btn-danger btn-sm" onclick="cancelMonitor('${escJs(m.monitorId)}','${escJs(m._ownerMode)}')">${active ? '取消監控' : '刪除'}</button></div>
+        <div class="m-actions">${canAutoReserve ? `<button class="btn btn-secondary btn-sm" onclick="setAutoFeature('${escJs(m.monitorId)}','autoTicket',${!m.autoTicket})">${m.autoTicket ? '關閉自動抽號' : '開啟自動抽號'}</button> <button class="btn btn-secondary btn-sm" onclick="setAutoFeature('${escJs(m.monitorId)}','autoReserve',${!m.autoReserve})">${m.autoReserve ? '關閉自動訂位' : '開啟自動訂位'}</button> ` : ''}<button class="btn btn-danger btn-sm" onclick="cancelMonitor('${escJs(m.monitorId)}','${escJs(m._ownerMode)}')">${active ? '取消監控' : '刪除'}</button></div>
       </div>`;
     }
     $('#monitor-list').innerHTML = html;
   } catch { $('#monitor-list').innerHTML = '<div class="empty-state">載入失敗</div>'; }
 }
 
-async function setAutoReserve(id, autoReserve) {
+async function setAutoFeature(id, key, value) {
   const res = await fetch(`/api/monitor/${id}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ sessionId: state.sessionId, autoReserve }),
+    body: JSON.stringify({ sessionId: state.sessionId, [key]: value }),
   });
   if (!res.ok) {
     const data = await res.json();
-    return alert(data.error || '更新自動訂位失敗');
+    return alert(data.error || '更新失敗');
   }
   renderMonitor();
 }
@@ -1320,7 +1325,7 @@ window.cancelAccountChoice = cancelAccountChoice;
 window.logout = logout;
 window.requestLocation = requestLocation;
 window.cancelMonitor = cancelMonitor;
-window.setAutoReserve = setAutoReserve;
+window.setAutoFeature = setAutoFeature;
 window.cancelReservation = cancelReservation;
 window.pickSlot = pickSlot;
 window.startMonitoringFromUI = startMonitoringFromUI;

@@ -1,6 +1,6 @@
 {
   "name": "sushiroad",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "description": "Sushiro Taiwan smart queue/reservation web service",
   "main": "server.js",
   "scripts": {
@@ -14,6 +14,7 @@
   "type": "commonjs",
   "dependencies": {
     "express": "^5.2.1",
+    "fcm-push-receiver": "^2.2.3",
     "push-receiver": "^2.1.1",
     "uuid": "^13.0.0"
   }

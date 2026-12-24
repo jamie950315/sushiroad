@@ -32,8 +32,15 @@ No build step. Tests run with Node's built-in test runner. Static files are serv
 - SushiRoad login sessions last 365 days and survive service restarts
 - Persistent sessions store only a SHA-256 token hash and an AES-256-GCM encrypted Basic Auth credential
 
-### Reservation Flow
-- Uses `/remote_auth/newreservation` (not `/remote/newticket` which requires app-level device registration)
+### Go-Now Ticket (立即前往)
+- `/remote/newticket` IS usable from the server. It needs `deviceId` (a generated UUID) + `googleregistrationid` (an FCM registration token) in the JSON body, plus `storeid, adult, child, tabletype, guid, region, customerid`. No Basic Auth, no separate device-registration endpoint, and the app has no Play Integrity/App Check, so a token obtained server-side is accepted.
+- The FCM token is fetched with `fcm-push-receiver` (ESM; loaded via dynamic `import()`) using the app's Firebase config (`FIREBASE_CONFIG` in server.js, from the decompiled strings.xml). The legacy `push-receiver` no longer works (Google removed its endpoint 2024-06-20).
+- One `deviceId`+token is generated once and persisted in `db.device`, then reused for every ticket.
+- Account monitors carry `autoTicket`: when the monitor hits the optimal moment (the same condition that otherwise notifies "go take a ticket"), it calls newticket automatically and pushes the ticket number + check-in code. `pendingTicket` is persisted before the POST and reconciled via `/remote/opentickets?guid=` so a lost response or restart never takes two tickets. Status becomes `ticketed`.
+- Check-in code = last 4 digits of `ticketId`. Cancel a go-now ticket via `/remote/cancel` with `{ticketId, guid, storeid, region}`.
+
+### Reservation Flow (預約 / go-later)
+- Uses `/remote_auth/newreservation` (Basic Auth)
 - Sushiro server has a bug: `newreservation` returns E010 even on success — we verify via `opentickets` endpoint
 - Check-in code = last 4 digits of `ticketId`
 - Time slots use `yyyyMMdd` date format and `HHmmss` time format
@@ -99,7 +106,7 @@ Base URL: `https://crm-tw.akindo-sushiro.co.jp/api/2.0`
 
 ### Known API Quirks
 - `newreservation` returns E010 (HTTP 500) even on success — must verify via `opentickets`
-- `newticket` (v2.0) requires hidden device registration via compiled Dart code — unusable from web
+- `newticket` is usable from the server: its "device registration" is just a `deviceId` UUID + an FCM `googleregistrationid`, both sendable in the body (see Go-Now Ticket above)
 - `newticket` (v1.0 at `/api/1.0/`) works but creates tickets in a legacy queue that stores don't call
 - `tabletype` valid values: `T` (table), `C` (counter), `P` (pair)
 - `seatconfig` date format: `yyyyMMdd` (not `yyyy-MM-dd`)
