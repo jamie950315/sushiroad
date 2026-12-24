@@ -11,6 +11,7 @@ A web-based reservation and wait-time monitoring tool for **Sushiro Taiwan (壽�
 - **Automatic Reservation While Monitoring** — For logged-in accounts, each monitor also watches for released reservation slots and books the closest one inside your early/late window, then sends the check-in code via ntfy.sh. Both auto features can be switched on or off per monitor
 - **Explicit Date and Time** — Select the intended dining date and time; past targets and targets sooner than the current queue are rejected instead of being silently moved to tomorrow
 - **Cross-Device Account Sync** — Active reservations, monitors, and user settings are tied to the logged-in Sushiro account, so another device signed into the same account can view, cancel, and reuse the same configuration
+- **Dining Hours Check** — Shows the selectable dining hours of the chosen store and date, and rejects times when the store is not serving
 - **Shared Monitor Polling** — Active monitors share one store-list fetch per 30 seconds to reduce external API traffic
 - **Configurable Timing** — Set how many minutes early or late you're willing to arrive
 - **Auto-Setup** — ntfy topic auto-generated from your email on login; geolocation persisted across sessions

@@ -615,6 +615,43 @@ app.get('/api/stores/:id/timeslots', async (req, res) => {
   }
 });
 
+// Sushiro publishes no opening hours, but its slot grid lists every bookable start
+// time per day, including full ones, so its range is the store's dining hours.
+function summarizeDiningHours(slots, today) {
+  const hours = {};
+  for (const { date, start } of slots) {
+    const day = date.replace(/(\d{4})(\d{2})(\d{2})/, '$1-$2-$3');
+    const time = `${start.slice(0, 2)}:${start.slice(2, 4)}`;
+    const range = hours[day] ||= { first: time, last: time };
+    if (time < range.first) range.first = time;
+    if (time > range.last) range.last = time;
+  }
+  // Today's elapsed slots are not listed, so the missing bounds come from the other days.
+  const days = Object.values(hours);
+  hours[today] = {
+    first: days.map(d => d.first).sort()[0],
+    last: hours[today]?.last ?? days.map(d => d.last).sort().at(-1),
+  };
+  return hours;
+}
+
+async function getDiningHours(storeid) {
+  const qs = new URLSearchParams({ storeid: String(storeid), numpersons: '2', guid: uuidv4(), tabletype: 'T', region: REGION });
+  const result = await sushiroFetch(`/info/reservationtimeslots?${qs}`);
+  if (!Array.isArray(result.data) || result.data.length === 0) throw new Error(`無法取得店鋪可用餐時段 (HTTP ${result.status})`);
+  return summarizeDiningHours(result.data, taipeiDateFromTimestamp(Date.now()));
+}
+
+app.get('/api/stores/:id/hours', async (req, res) => {
+  try {
+    const id = validInt(req.params.id);
+    if (id === null) return res.status(400).json({ error: 'invalid storeid' });
+    res.json(await getDiningHours(id));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // --- Reservation ---
 
 async function findOpenReservation(auth, { storeid, date, time }) {
@@ -843,6 +880,11 @@ app.post('/api/monitor', async (req, res) => {
     const stores = await getMonitorStores();
     const selectedStore = stores.find(store => Number(store.id) === sid);
     if (!selectedStore) return res.status(400).json({ error: '找不到選擇的店鋪' });
+    const range = (await getDiningHours(sid))[targetDate];
+    if (!range) return res.status(400).json({ error: `這家店 ${targetDate} 沒有開放用餐，請選擇其他日期` });
+    if (targetTime < range.first || targetTime > range.last) {
+      return res.status(400).json({ error: `這家店 ${targetDate} 可選擇的用餐時間為 ${range.first}～${range.last}，請重新選擇` });
+    }
     const currentWait = validInt(selectedStore.wait) ?? 0;
     const minutesUntilTarget = (targetAt - now) / 60000;
     if (selectedStore.storeStatus !== 'CLOSED' && currentWait > 0 && minutesUntilTarget < currentWait) {
@@ -1476,6 +1518,6 @@ if (require.main === module) {
 
 module.exports = {
   app, monitors, sessions, safeMonitor, sendNtfyNotification, SESSION_TTL_MS,
-  sessionStorageKey, targetTimestamp, monitorStoreCache, checkAndNotify, restorePersistedMonitors,
+  sessionStorageKey, targetTimestamp, monitorStoreCache, checkAndNotify, restorePersistedMonitors, summarizeDiningHours,
   _setDeviceForTest: (device) => { db.device = device; },
 };

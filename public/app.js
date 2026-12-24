@@ -147,6 +147,46 @@ function formatTargetTimeDisplay(value) {
 function updateTargetPickerDisplays() {
   $('#target-date-display').textContent = formatTargetDateDisplay($('#target-date').value);
   $('#target-time-display').textContent = formatTargetTimeDisplay($('#target-time').value);
+  renderDiningHours();
+}
+// Returns why the chosen date and time cannot be used, or null when it can.
+function diningTimeError(targetDate, targetTime) {
+  if (!state.diningHours) return null;
+  const range = state.diningHours[targetDate];
+  if (!range) return `這家店 ${targetDate} 沒有開放用餐，請選擇其他日期`;
+  if (targetTime < range.first || targetTime > range.last) {
+    return `這家店 ${targetDate} 可選擇的用餐時間為 ${range.first}～${range.last}，請重新選擇`;
+  }
+  return null;
+}
+function renderDiningHours() {
+  const el = $('#target-hours');
+  const targetDate = $('#target-date').value;
+  const error = diningTimeError(targetDate, $('#target-time').value);
+  const range = state.diningHours?.[targetDate];
+  el.classList.toggle('warning-text', Boolean(error || state.diningHoursError));
+  el.textContent = state.diningHoursError
+    || (error ? `⚠️ ${error}` : range ? `🕒 當天可選擇的用餐時間：${range.first}～${range.last}` : '');
+}
+async function loadDiningHours(storeId) {
+  state.diningHours = null;
+  state.diningHoursError = '';
+  renderDiningHours();
+  let hours = null;
+  let error = '';
+  try {
+    const res = await fetch(`/api/stores/${storeId}/hours`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error);
+    hours = data;
+  } catch {
+    error = '⚠️ 暫時無法取得這家店的可用餐時間，建立監控時會再檢查';
+  }
+  // Another store may have been selected while this one was loading.
+  if (String(state.selectedStore?.id) !== String(storeId)) return;
+  state.diningHours = hours;
+  state.diningHoursError = error;
+  renderDiningHours();
 }
 function setTargetDateBounds() {
   const today = taipeiDateValue();
@@ -576,6 +616,7 @@ function selectStore(id) {
   $('#selected-store-info').innerHTML = `<div class="store-main"><div class="store-name">${esc(s.name)}</div><div class="store-address">${esc(s.address)}</div>${dist}</div>
     <div class="store-status"><span class="status-badge ${open?'open':'closed'}">${open?'營業中':'未營業'}</span></div>`;
   showStep('config');
+  loadDiningHours(s.id);
 }
 
 function showStep(s) { $$('#page-stores .step').forEach(el => el.classList.remove('active')); $(`#step-${s}`).classList.add('active'); }
@@ -676,6 +717,8 @@ async function handleSubmit() {
   const targetAt = targetTimestamp(targetDate, targetTime);
   if (targetAt <= Date.now()) return alert('選擇的用餐日期時間已經過了，請重新選擇');
   if (targetDate > addDaysToDateValue(taipeiDateValue(), 30)) return alert('用餐日期最多可選擇未來 30 天內');
+  const hoursError = diningTimeError(targetDate, targetTime);
+  if (hoursError) return alert(hoursError);
   saveReservationPeople();
   state.pendingSubmit = {
     store: { ...state.selectedStore },

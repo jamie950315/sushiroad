@@ -49,6 +49,7 @@ No build step. Tests run with Node's built-in test runner. Static files are serv
 ### Monitoring
 - Monitors are persisted and restored after service restarts
 - Monitoring requires an explicit Taipei `targetDate` and `targetTime`; past targets are never rolled into the next day
+- Targets outside the store's dining hours are rejected in the UI and by `POST /api/monitor`. Sushiro has no opening-hours field, so `GET /api/stores/:id/hours` derives each day's first and last start time from the `reservationtimeslots` grid, which also lists full slots
 - Targets sooner than the store's current wait are rejected before a monitor is created
 - Each monitor polls store wait time at configurable intervals (30-300s)
 - Configurable early/late window (how many minutes early or late is acceptable)

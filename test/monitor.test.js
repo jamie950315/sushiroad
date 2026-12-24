@@ -8,7 +8,7 @@ const path = require('node:path');
 const testDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sushiroad-test-'));
 process.env.SUSHIROAD_DB = path.join(testDir, 'db.json');
 
-const { app, monitors, sessions, sessionStorageKey, targetTimestamp, monitorStoreCache, checkAndNotify, restorePersistedMonitors } = require('../server');
+const { app, monitors, sessions, sessionStorageKey, targetTimestamp, monitorStoreCache, checkAndNotify, restorePersistedMonitors, summarizeDiningHours } = require('../server');
 
 let server;
 let port;
@@ -36,6 +36,14 @@ function futureTarget(minutes = 60) {
   };
 }
 
+// Full slots spanning whole days, so targets at any time of day pass the dining-hours check.
+function openAllDay() {
+  return [0, 1, 2, 3].flatMap(offset => {
+    const date = new Date(Date.now() + offset * 86400000).toLocaleDateString('en-CA', { timeZone: 'Asia/Taipei' }).replace(/-/g, '');
+    return ['000000', '235900'].map(start => ({ date, start, availability: 'UNAVAILABLE' }));
+  });
+}
+
 function mockExternalFetch(ntfyStatus = 200, store = { id: 123, name: '測試店', wait: 0, storeStatus: 'CLOSED' }) {
   const ntfyPayloads = [];
   monitorStoreCache.stores = null;
@@ -48,6 +56,9 @@ function mockExternalFetch(ntfyStatus = 200, store = { id: 123, name: '測試店
     }
     if (String(url).includes('/info/storelist')) {
       return new Response(JSON.stringify([store]), { status: 200 });
+    }
+    if (String(url).includes('/info/reservationtimeslots')) {
+      return new Response(JSON.stringify(openAllDay()), { status: 200 });
     }
     throw new Error(`Unexpected fetch: ${url}`);
   };
@@ -251,6 +262,53 @@ test('explicit dates prevent silent next-day rollover and impossible wait target
   await removeMonitor(created.body.monitorId);
 });
 
+test('dining hours come from the slot grid and cover elapsed slots of today', () => {
+  const slot = (date, start) => ({ date, start, availability: 'UNAVAILABLE' });
+  const slots = [
+    slot('20261225', '210000'), slot('20261225', '103000'),
+    slot('20261227', '110000'), slot('20261227', '203000'),
+  ];
+  const evening = summarizeDiningHours(slots, '2026-12-24');
+  assert.deepEqual(evening['2026-12-25'], { first: '10:30', last: '21:00' });
+  assert.equal(evening['2026-12-26'], undefined);
+  assert.deepEqual(evening['2026-12-24'], { first: '10:30', last: '21:00' });
+
+  const afternoon = summarizeDiningHours([slot('20261224', '150000'), slot('20261224', '200000'), ...slots], '2026-12-24');
+  assert.deepEqual(afternoon['2026-12-24'], { first: '10:30', last: '20:00' });
+});
+
+test('monitors are rejected outside the dining hours of the store', { concurrency: false }, async () => {
+  mockExternalFetch(200);
+  const baseFetch = global.fetch;
+  const day = offset => new Date(Date.now() + offset * 86400000).toLocaleDateString('en-CA', { timeZone: 'Asia/Taipei' });
+  let slots = ['110000', '210000'].map(start => ({ date: day(1).replace(/-/g, ''), start, availability: 'UNAVAILABLE' }));
+  global.fetch = async (url, options) => String(url).includes('/info/reservationtimeslots')
+    ? new Response(JSON.stringify(slots), { status: 200 })
+    : baseFetch(url, options);
+  const create = (targetDate, targetTime) => request('POST', '/api/monitor', {
+    sessionId: 'hours', storeid: 123, storeName: '測試店', targetDate, targetTime, ntfyTopic: 'hours-test',
+  });
+  addSession('hours', 'hours@example.com');
+
+  for (const time of ['10:59', '21:01']) {
+    const rejected = await create(day(1), time);
+    assert.equal(rejected.status, 400);
+    assert.match(rejected.body.error, /11:00～21:00/);
+  }
+  const closedDay = await create(day(2), '12:00');
+  assert.equal(closedDay.status, 400);
+  assert.match(closedDay.body.error, /沒有開放/);
+
+  for (const time of ['11:00', '21:00']) {
+    const accepted = await create(day(1), time);
+    assert.equal(accepted.status, 200);
+    await removeMonitor(accepted.body.monitorId);
+  }
+
+  slots = [];
+  assert.equal((await create(day(1), '12:00')).status, 500);
+});
+
 test('Taipei target timestamps validate calendar dates and cross midnight explicitly', () => {
   assert.equal(targetTimestamp('2026-02-30', '12:00'), null);
   assert.equal(targetTimestamp('2028-02-29', '12:00'), Date.parse('2028-02-29T12:00:00+08:00'));
@@ -279,7 +337,7 @@ function mockReservationApi({ slots, reserve }) {
   const api = { payloads, posts: [], open: [] };
   global.fetch = async (url, options = {}) => {
     const json = (data, status = 200) => new Response(JSON.stringify(data), { status });
-    if (String(url).includes('/info/reservationtimeslots')) return json(slots);
+    if (String(url).includes('/info/reservationtimeslots')) return json([...openAllDay(), ...slots]);
     if (String(url).includes('/remote_auth/opentickets')) return json({ RESERVATIONS: api.open });
     if (String(url).includes('/remote_auth/newreservation')) {
       const body = JSON.parse(options.body);
@@ -486,6 +544,7 @@ function goNowMock({ newticket, store } = {}) {
     const json = (d, s = 200) => new Response(JSON.stringify(d), { status: s });
     if (u === 'https://ntfy.sh') { api.payloads.push(JSON.parse(options.body)); return new Response('', { status: 200 }); }
     if (u.includes('/info/storelist')) return json([base]);
+    if (u.includes('/info/reservationtimeslots')) return json(openAllDay());
     if (u.includes('/remote/newticket')) {
       const body = JSON.parse(options.body); api.posts.push(body);
       const r = (newticket || (() => ({ data: { ticketId: 563829370, number: '496', queueDate: '20261224', queueTime: '202407', wait: 50, status: 'WAITING' } })))(body, api);
@@ -562,8 +621,9 @@ for (const booked of [true, false]) {
       const u = String(url);
       const json = (d, s = 200) => new Response(JSON.stringify(d), { status: s });
       if (u.includes('/info/reservationtimeslots')) {
-        if (bookings) return json([]);
-        const local = new Date(monitorTarget() + 8 * 3600000).toISOString();
+        const monitor = [...monitors.values()].find(m => m.storeid === 777);
+        if (bookings || !monitor) return json(openAllDay());
+        const local = new Date(monitor.targetAt + 8 * 3600000).toISOString();
         return json([{ availability: 'AVAILABLE', date: local.slice(0, 10).replace(/-/g, ''), start: `${local.slice(11, 16).replace(':', '')}00` }]);
       }
       if (u.includes('/remote_auth/newreservation')) {
@@ -577,7 +637,6 @@ for (const booked of [true, false]) {
       }
       return baseFetch(url, options);
     };
-    const monitorTarget = () => [...monitors.values()].find(m => m.storeid === 777).targetAt;
 
     const id = await createTicketMonitor(`tk-hold-${booked}`, api, { autoReserve: true });
     const m = monitors.get(id);
