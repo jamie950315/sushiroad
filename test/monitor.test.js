@@ -8,7 +8,7 @@ const path = require('node:path');
 const testDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sushiroad-test-'));
 process.env.SUSHIROAD_DB = path.join(testDir, 'db.json');
 
-const { app, monitors, sessions, sessionStorageKey, targetTimestamp, monitorStoreCache, checkAndNotify } = require('../server');
+const { app, monitors, sessions, sessionStorageKey, targetTimestamp, monitorStoreCache, checkAndNotify, restorePersistedMonitors } = require('../server');
 
 let server;
 let port;
@@ -397,6 +397,67 @@ test('only consecutive booking rejections switch auto-reserve off', { concurrenc
   await checkAndNotify(id);
   assert.equal(monitor.autoReserve, false);
   assert.equal(api.posts.length, 5);
+  await removeMonitor(id);
+});
+
+async function createPlainMonitor(sessionId, store) {
+  const payloads = mockExternalFetch(200, store);
+  addSession(sessionId, `${sessionId}@example.com`);
+  const created = await request('POST', '/api/monitor', {
+    sessionId, storeid: 123, storeName: '測試店', ...futureTarget(), ntfyTopic: 'fail-test', lateWindow: 15,
+  });
+  assert.equal(created.status, 200);
+  await settle();
+  const failures = () => payloads.filter(p => /監控失敗/.test(p.title));
+  return { id: created.body.monitorId, monitor: monitors.get(created.body.monitorId), failures };
+}
+
+test('a monitor fails with one notification only after its late window ends', { concurrency: false }, async () => {
+  const { id, monitor, failures } = await createPlainMonitor('fail-open', { id: 123, name: '測試店', wait: 40, storeStatus: 'OPEN' });
+  monitor.targetAt = Date.now() - 10 * 60000;
+  await checkAndNotify(id);
+  assert.equal(monitor.status, 'monitoring');
+  assert.equal(failures().length, 0);
+
+  monitor.targetAt = Date.now() - 16 * 60000;
+  await checkAndNotify(id);
+  await checkAndNotify(id);
+  assert.equal(monitor.status, 'failed');
+  assert.equal(failures().length, 1);
+  assert.match(failures()[0].message, /40 分鐘/);
+  await removeMonitor(id);
+});
+
+test('an expired monitor fails with a notification even when the store list is unavailable', { concurrency: false }, async () => {
+  const { id, monitor, failures } = await createPlainMonitor('fail-down');
+  const baseFetch = global.fetch;
+  global.fetch = async (url, options) => {
+    if (String(url).includes('/info/storelist')) throw new Error('offline');
+    return baseFetch(url, options);
+  };
+  monitorStoreCache.stores = null;
+  monitorStoreCache.fetchedAt = 0;
+  monitor.targetAt = Date.now() - 31 * 60000;
+  await checkAndNotify(id);
+  assert.equal(monitor.status, 'failed');
+  assert.equal(failures().length, 1);
+  await removeMonitor(id);
+});
+
+test('a monitor that expired while the service was down still sends its failure notification', { concurrency: false }, async () => {
+  const { id, monitor, failures } = await createPlainMonitor('fail-restart');
+  monitor.targetAt = Date.now() - 29 * 60000;
+  await checkAndNotify(id);
+  clearInterval(monitor.intervalId);
+  monitors.delete(id);
+
+  restorePersistedMonitors();
+  const restored = monitors.get(id);
+  assert.notEqual(restored.status, 'failed');
+  restored.targetAt -= 2 * 60000;
+  await checkAndNotify(id);
+  assert.equal(restored.status, 'failed');
+  assert.equal(failures().length, 1);
   await removeMonitor(id);
 });
 

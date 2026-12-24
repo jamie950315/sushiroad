@@ -55,6 +55,7 @@ No build step. Tests run with Node's built-in test runner. Static files are serv
 - Notification logic: `wait=0` → "go eat directly", `wait>0 && now+wait≈target` → "go take ticket"
 - Account monitors carry `autoReserve`: each poll first checks `reservationtimeslots` and books the available slot closest to the target inside the early/late window, even while the store is closed; the wait-time notification remains active until then
 - Auto-reserve uses the newest live session of the owning account; guests can never enable it, and monitors created before this feature stay off until toggled via `PATCH /api/monitor/:id`
+- A monitor fails once the target is past by the late window (at least 5 minutes), or by 30 minutes when the store is closed or unreachable; every such failure sends an ntfy notification, including targets that expired while the service was down
 - Slots the user declined in the slot picker are stored in `declinedSlots` and never auto-booked
 - `pendingReservation` is persisted before the booking POST and checked against `opentickets` on the next poll, so a lost response or restart does not double-book. While that check cannot complete, auto-ticket is held and one warning is sent
 - E052, an authentication failure, a logged-out account, or 3 consecutive rejected bookings turn auto-reserve off with a notification; monitoring continues. A poll that finds no bookable slot resets the count

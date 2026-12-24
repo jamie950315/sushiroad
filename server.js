@@ -1254,6 +1254,23 @@ async function takeAutoTicket(m) {
   return false;
 }
 
+async function failMonitor(m) {
+  clearInterval(m.intervalId);
+  m.status = 'failed';
+  monitorLog(m, '目標時間已過，監控失敗');
+  // Save before notifying so a restart never reports the same failure twice.
+  if (monitors.has(m.monitorId)) persistMonitor(m);
+  const outcome = m.pendingReservation || m.pendingTicket
+    ? '⚠️ 有一筆訂位或抽號的結果未能確認，請打開壽司郎 APP 查看。'
+    : m.autoReserve || m.autoTicket ? '沒有訂到位，也沒有抽到號。' : '沒有等到合適的抽號時機。';
+  await notifyMonitor(m, {
+    title: `壽司郎 ${m.storeName} - 監控失敗`,
+    message: `❌ 目標時間已過，監控已結束\n${outcome}\n📅 ${m.targetDate} ${m.targetTime}\n👥 ${m.adult}大${m.child}小${m.lastWait == null ? '' : `\n⏱️ 最後一次查到的等候時間 ${m.lastWait} 分鐘`}`,
+    priority: 5,
+    tags: ['sushi', 'x'],
+  });
+}
+
 async function checkAndNotify(monitorId) {
   const m = monitors.get(monitorId);
   if (!m || DONE_MONITOR_STATUSES.includes(m.status)) {
@@ -1285,6 +1302,12 @@ async function checkAndNotify(monitorId) {
     // Re-check after await: monitor might have been cancelled
     if (!monitors.has(monitorId) || m.status === 'cancelled') return;
 
+    // Checked before the store lookup so an outage or a closed store cannot keep an expired monitor alive.
+    if (minutesUntilTarget < -30) {
+      await failMonitor(m);
+      return;
+    }
+
     const stores = await getMonitorStores();
     const store = stores.find(s => s.id === m.storeid);
 
@@ -1296,11 +1319,6 @@ async function checkAndNotify(monitorId) {
     if (store.storeStatus === 'CLOSED') {
       m.status = 'waiting';
       m.logs.push(`[${ts}] ${store.name} 未營業 | 目標還有 ${Math.round(minutesUntilTarget)}分`);
-      if (minutesUntilTarget < -30) {
-        m.status = 'failed';
-        m.logs.push(`[${ts}] 目標時間已過`);
-        clearInterval(m.intervalId);
-      }
       if (m.logs.length > MAX_MONITOR_LOGS) m.logs.shift();
       return;
     }
@@ -1364,10 +1382,8 @@ async function checkAndNotify(monitorId) {
         m.status = 'failed';
       }
       clearInterval(m.intervalId);
-    } else if (minutesUntilTarget < -5) {
-      m.status = 'failed';
-      m.logs.push(`[${ts}] 目標時間已過`);
-      clearInterval(m.intervalId);
+    } else if (minutesUntilTarget < -Math.max(5, lateMin)) {
+      await failMonitor(m);
     }
   } catch (err) {
     m.logs.push(`[${ts}] 錯誤: ${err.message}`);
@@ -1409,7 +1425,7 @@ function restorePersistedMonitors() {
       continue;
     }
 
-    let isDone = DONE_MONITOR_STATUSES.includes(record.status);
+    const isDone = DONE_MONITOR_STATUSES.includes(record.status);
     const createdAt = new Date(record.createdAt).getTime();
     if (isDone && Number.isFinite(createdAt) && createdAt < now - 12 * 3600 * 1000) {
       delete db.monitors[id];
@@ -1422,11 +1438,6 @@ function restorePersistedMonitors() {
       continue;
     }
     if (!validDateValue(record.targetDate)) record.targetDate = taipeiDateFromTimestamp(record.targetAt);
-    if (!isDone && record.targetAt <= now) {
-      record.status = 'failed';
-      record.logs = [...(Array.isArray(record.logs) ? record.logs : []), '[系統] 目標日期時間已過，監控已停止'].slice(-MAX_MONITOR_LOGS);
-      isDone = true;
-    }
     if (!record.ownerType || !record.ownerId) {
       const legacyOwner = record.accountKey || accountKey(record.accountEmail);
       if (!legacyOwner) {
@@ -1446,6 +1457,7 @@ function restorePersistedMonitors() {
       logs: Array.isArray(record.logs) ? record.logs.slice(-MAX_MONITOR_LOGS) : [],
     };
 
+    // Expired monitors are polled too, so the normal check fails them and sends the notification.
     if (!isDone) {
       monitor.intervalId = setInterval(() => checkAndNotify(monitor.monitorId), pollSec * 1000);
     }
@@ -1464,6 +1476,6 @@ if (require.main === module) {
 
 module.exports = {
   app, monitors, sessions, safeMonitor, sendNtfyNotification, SESSION_TTL_MS,
-  sessionStorageKey, targetTimestamp, monitorStoreCache, checkAndNotify,
+  sessionStorageKey, targetTimestamp, monitorStoreCache, checkAndNotify, restorePersistedMonitors,
   _setDeviceForTest: (device) => { db.device = device; },
 };
