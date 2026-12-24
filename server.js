@@ -1085,7 +1085,11 @@ async function tryAutoReserve(m) {
   const slots = await sushiroFetch(`/info/reservationtimeslots?${qs}`);
   if (!Array.isArray(slots.data)) throw new Error(`無法取得預約時段 (HTTP ${slots.status})`);
   const slot = pickReservableSlot(m, slots.data);
-  if (!slot) return false;
+  if (!slot) {
+    // Only rejections on back-to-back polls count toward the limit.
+    m.reserveRejections = 0;
+    return false;
+  }
 
   // The monitor may have been cancelled or switched off while slots were loading.
   if (!monitors.has(m.monitorId) || !m.autoReserve) return false;
@@ -1192,6 +1196,19 @@ async function stopAutoTicket(m, reason) {
   });
 }
 
+// Warns once per unconfirmed booking; the flag is persisted with pendingReservation.
+async function holdAutoTicket(m, waitMinutes) {
+  monitorLog(m, '訂位結果尚未確認，暫緩自動抽號');
+  if (m.pendingReservation.holdNotified) return;
+  m.pendingReservation.holdNotified = true;
+  await notifyMonitor(m, {
+    title: `壽司郎 ${m.storeName} - 訂位結果待確認`,
+    message: `⚠️ 剛才的訂位可能已成功，但暫時無法確認，已先暫緩自動抽號以免重複。\n⏱️ 目前等候 ${waitMinutes} 分鐘\n📡 系統會繼續確認。請同時打開壽司郎 APP 查看預約，若沒有預約，可自行按「立即前往」抽號。`,
+    priority: 5,
+    tags: ['sushi', 'warning'],
+  });
+}
+
 // Takes a live-queue ticket now. Returns true once the monitor holds a ticket.
 async function takeAutoTicket(m) {
   const auth = getAccountAuth(m.ownerId);
@@ -1247,6 +1264,7 @@ async function checkAndNotify(monitorId) {
   m.isRunning = true;
 
   // Slots can open while the store is closed, so this runs before the wait-time check.
+  let reservationUnconfirmed = false;
   try {
     if (await tryAutoReserve(m)) {
       m.isRunning = false;
@@ -1255,6 +1273,7 @@ async function checkAndNotify(monitorId) {
     }
   } catch (err) {
     monitorLog(m, `自動訂位檢查失敗: ${err.message}`);
+    reservationUnconfirmed = Boolean(m.pendingReservation);
   }
 
   const now = new Date();
@@ -1319,6 +1338,11 @@ async function checkAndNotify(monitorId) {
 
     if (shouldNotify && m.autoTicket) {
       if (!monitors.has(monitorId) || m.status === 'cancelled') return;
+      // The booking may exist, so hold the ticket until a later poll can confirm it.
+      if (reservationUnconfirmed) {
+        await holdAutoTicket(m, waitMinutes);
+        return;
+      }
       if (await takeAutoTicket(m)) return;
       // Auto-ticket failed but monitoring continues; fall through to notify instead.
     }
@@ -1440,6 +1464,6 @@ if (require.main === module) {
 
 module.exports = {
   app, monitors, sessions, safeMonitor, sendNtfyNotification, SESSION_TTL_MS,
-  sessionStorageKey, targetTimestamp, monitorStoreCache,
+  sessionStorageKey, targetTimestamp, monitorStoreCache, checkAndNotify,
   _setDeviceForTest: (device) => { db.device = device; },
 };

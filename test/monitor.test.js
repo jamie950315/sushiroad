@@ -8,7 +8,7 @@ const path = require('node:path');
 const testDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sushiroad-test-'));
 process.env.SUSHIROAD_DB = path.join(testDir, 'db.json');
 
-const { app, monitors, sessions, sessionStorageKey, targetTimestamp, monitorStoreCache } = require('../server');
+const { app, monitors, sessions, sessionStorageKey, targetTimestamp, monitorStoreCache, checkAndNotify } = require('../server');
 
 let server;
 let port;
@@ -377,6 +377,29 @@ test('a booking whose response was lost is recovered without booking twice', { c
   await removeMonitor(id);
 });
 
+test('only consecutive booking rejections switch auto-reserve off', { concurrency: false }, async () => {
+  const { target, slot } = slotTarget();
+  const slots = [slot(0)];
+  const api = mockReservationApi({ slots, reserve: () => ({ data: { code: 'E999' }, status: 500 }) });
+  const id = await createAutoMonitor('auto-reject', target);
+  const monitor = monitors.get(id);
+  await checkAndNotify(id);
+  assert.equal(monitor.reserveRejections, 2);
+
+  slots[0].availability = 'UNAVAILABLE';
+  await checkAndNotify(id);
+  assert.equal(monitor.reserveRejections, 0);
+
+  slots[0].availability = 'AVAILABLE';
+  await checkAndNotify(id);
+  await checkAndNotify(id);
+  assert.equal(monitor.autoReserve, true);
+  await checkAndNotify(id);
+  assert.equal(monitor.autoReserve, false);
+  assert.equal(api.posts.length, 5);
+  await removeMonitor(id);
+});
+
 test('guest monitors cannot enable auto-reserve', { concurrency: false }, async () => {
   mockExternalFetch(200);
   const created = await request('POST', '/api/monitor', {
@@ -466,6 +489,50 @@ test('a go-now ticket whose response was lost is recovered without taking a seco
   assert.equal(api.posts.length, 1);
   await removeMonitor(id);
 });
+
+for (const booked of [true, false]) {
+  test(`auto-ticket waits for an unconfirmed booking that ${booked ? 'succeeded' : 'failed'}`, { concurrency: false }, async () => {
+    const api = goNowMock();
+    const baseFetch = global.fetch;
+    let lookupDown = true;
+    let bookings = 0;
+    let wanted;
+    global.fetch = async (url, options = {}) => {
+      const u = String(url);
+      const json = (d, s = 200) => new Response(JSON.stringify(d), { status: s });
+      if (u.includes('/info/reservationtimeslots')) {
+        if (bookings) return json([]);
+        const local = new Date(monitorTarget() + 8 * 3600000).toISOString();
+        return json([{ availability: 'AVAILABLE', date: local.slice(0, 10).replace(/-/g, ''), start: `${local.slice(11, 16).replace(':', '')}00` }]);
+      }
+      if (u.includes('/remote_auth/newreservation')) {
+        bookings++;
+        wanted = JSON.parse(options.body);
+        throw new Error('timeout');
+      }
+      if (u.includes('/remote_auth/opentickets')) {
+        if (lookupDown) return json({}, 503);
+        return json({ RESERVATIONS: booked ? [{ TICKET_DETAIL: { ticketId: 987654, number: 42, storeId: '777', queueDate: wanted.date, start: wanted.time } }] : [] });
+      }
+      return baseFetch(url, options);
+    };
+    const monitorTarget = () => [...monitors.values()].find(m => m.storeid === 777).targetAt;
+
+    const id = await createTicketMonitor(`tk-hold-${booked}`, api, { autoReserve: true });
+    const m = monitors.get(id);
+    await checkAndNotify(id);
+    assert.equal(bookings, 1);
+    assert.equal(api.posts.length, 0);
+    assert.equal(m.status, 'monitoring');
+    assert.equal(api.payloads.filter(p => /訂位結果待確認/.test(p.title)).length, 1);
+
+    lookupDown = false;
+    await checkAndNotify(id);
+    assert.equal(m.status, booked ? 'reserved' : 'ticketed');
+    assert.equal(api.posts.length, booked ? 0 : 1);
+    await removeMonitor(id);
+  });
+}
 
 test('guest monitors cannot enable auto-ticket', { concurrency: false }, async () => {
   mockExternalFetch(200);
