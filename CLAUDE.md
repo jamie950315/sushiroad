@@ -37,6 +37,8 @@ No build step. Tests run with Node's built-in test runner. Static files are serv
 - The FCM token is fetched with `fcm-push-receiver` (ESM; loaded via dynamic `import()`) using the app's Firebase config (`FIREBASE_CONFIG` in server.js, from the decompiled strings.xml). The legacy `push-receiver` no longer works (Google removed its endpoint 2024-06-20).
 - One `deviceId`+token is generated once and persisted in `db.device`, then reused for every ticket.
 - Account monitors carry `autoTicket`: when the monitor hits the optimal moment (the same condition that otherwise notifies "go take a ticket"), it calls newticket automatically and pushes the ticket number + check-in code. `pendingTicket` is persisted before the POST and reconciled via `/remote/opentickets?guid=` so a lost response or restart never takes two tickets. Status becomes `ticketed`.
+- A rejected attempt is retried on the next poll, up to 3 times; if the next poll would miss the window, or retrying is pointless, the user is notified to take a ticket manually and the monitor ends.
+- Taken tickets are stored in `db.tickets` and listed on the history tab through `GET /api/tickets`. `POST /api/ticket/cancel` picks `/remote/cancel` (go-now) or `/remote_auth/cancel` (reservation), and reports success only on `SUCCESS` or when the item is gone from the live list.
 - Check-in code = last 4 digits of `ticketId`. Cancel a go-now ticket via `/remote/cancel` with `{ticketId, guid, storeid, region}`.
 
 ### Reservation Flow (預約 / go-later)
@@ -54,6 +56,9 @@ No build step. Tests run with Node's built-in test runner. Static files are serv
 - Each monitor polls store wait time at configurable intervals (30-300s)
 - Configurable early/late window (how many minutes early or late is acceptable)
 - Notification logic: `wait=0` → "go eat directly", `wait>0 && now+wait≈target` → "go take ticket"
+- The estimated seating time (`now+wait`) must fall between `target-earlyWindow` and `target+lateWindow`; when the queue is already too long for that, one "可能趕不上" warning is sent and monitoring continues
+- When a monitor books or takes a ticket, the account's other monitors within 3 hours of the same target are cancelled, and only one of them may have a booking in flight
+- Finished monitors are kept for 12 hours after `finishedAt`
 - Account monitors carry `autoReserve`: each poll first checks `reservationtimeslots` and books the available slot closest to the target inside the early/late window, even while the store is closed; the wait-time notification remains active until then
 - Auto-reserve uses the newest live session of the owning account; guests can never enable it, and monitors created before this feature stay off until toggled via `PATCH /api/monitor/:id`
 - A monitor fails once the target is past by the late window (at least 5 minutes), or by 30 minutes when the store is closed or unreachable; every such failure sends an ntfy notification, including targets that expired while the service was down
@@ -77,6 +82,10 @@ No build step. Tests run with Node's built-in test runner. Static files are serv
 - URL params validated with strict integer regex
 - Session cleanup cancels orphan monitors
 - Geolocation coordinates validated before restoring from localStorage
+
+### Persistence (Server)
+- State lives in `data/sushiroad.db.json`, flushed to disk and replaced atomically
+- The service refuses to start when that file is unreadable, instead of overwriting it with an empty database; repair or move the file, then restart
 
 ### Persistence (Browser)
 - Session (sessionId + email) in localStorage

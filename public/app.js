@@ -379,6 +379,30 @@ function copyConfirmedTopic(button) {
 function loadHistory() { try { return JSON.parse(localStorage.getItem(HISTORY_KEY)) || []; } catch { return []; } }
 function saveHistory(h) { localStorage.setItem(HISTORY_KEY, JSON.stringify(h)); }
 function addHistory(e) { const h = loadHistory(); h.unshift(e); if (h.length > 50) h.length = 50; saveHistory(h); }
+function markHistoryCancelled(ticketId) {
+  saveHistory(loadHistory().map(e => (e.ticketId && String(e.ticketId) === String(ticketId) ? { ...e, status: 'cancelled' } : e)));
+}
+// Resolves to true only when the server confirmed the cancellation.
+async function requestTicketCancel(ticketId, storeid) {
+  let error = '';
+  try {
+    const res = await fetch('/api/ticket/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: state.sessionId, ticketId, storeid }),
+    });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      markHistoryCancelled(ticketId);
+      return true;
+    }
+    error = data.error || '請稍後再試';
+  } catch {
+    error = '連線錯誤';
+  }
+  alert(`取消失敗：${error}\n請到「紀錄」頁或壽司郎 APP 確認是否仍有預約或號碼。`);
+  return false;
+}
 function saveReservationPeople() {
   setSetting('reservationAdult', state.adult);
   setSetting('reservationChild', state.child);
@@ -1029,16 +1053,13 @@ async function confirmAndReserve(slot, accountSessionId = state.sessionId) {
     $('#btn-cancel-ticket').textContent = '取消預約';
     $('#btn-cancel-ticket').onclick = async () => {
       if (!confirm('取消預約？')) return;
-      await fetch('/api/ticket/cancel', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId: state.sessionId, ticketId: data.ticketId, storeid: state.selectedStore.id }),
-      });
+      if (!await requestTicketCancel(data.ticketId, data.storeid)) return;
       $('#ticket-status').innerHTML = '<div class="status-icon">✅</div><div class="status-text">已取消</div>';
       $('#btn-cancel-ticket').style.display = 'none';
     };
     addHistory({
       storeName: data.storeName || state.selectedStore.name,
-      ticketNo: ticketNum, checkinCode, mode: 'reservation',
+      ticketId: data.ticketId, ticketNo: ticketNum, checkinCode, mode: 'reservation',
       status: 'active', adult: state.adult, child: state.child,
       date: dateStr, time: timeStr, createdAt: new Date().toISOString(),
     });
@@ -1137,14 +1158,23 @@ async function renderAccountReservations(history = loadHistory()) {
   $('#btn-clear-history').style.display = history.length ? 'block' : 'none';
   $('#history-list').innerHTML = '<div class="loading"><div class="spinner"></div><p>載入中...</p></div>';
   try {
-    const res = await fetch('/api/reservations?sessionId=' + encodeURIComponent(state.sessionId || ''));
-    if (!res.ok) throw new Error('load failed');
-    const reservations = await res.json();
+    // Loaded independently so a failed reservation lookup never hides a ticket's check-in code.
+    const [tickets, reservations] = await Promise.all(['tickets', 'reservations'].map(async kind => {
+      try {
+        const res = await fetch(`/api/${kind}?sessionId=${encodeURIComponent(state.sessionId || '')}`);
+        return res.ok ? await res.json() : null;
+      } catch { return null; }
+    }));
     let html = '';
-    if (reservations.length) {
+    if (tickets?.length) {
+      html += '<div class="history-section-title">目前的現場號碼（立即前往）</div>';
+      html += tickets.map(ticketCard).join('');
+    }
+    if (reservations?.length) {
       html += '<div class="history-section-title">帳號目前預約</div>';
       html += reservations.map(reservationCard).join('');
     }
+    if (!tickets || !reservations) html += '<div class="empty-state">部分資料暫時無法載入，請稍後再試</div>';
     if (history.length) {
       html += '<div class="history-section-title">本裝置紀錄</div>';
       html += renderLocalHistoryCards(history);
@@ -1153,6 +1183,16 @@ async function renderAccountReservations(history = loadHistory()) {
   } catch {
     $('#history-list').innerHTML = history.length ? renderLocalHistoryCards(history) : '<div class="empty-state">載入失敗</div>';
   }
+}
+
+function ticketCard(t) {
+  return `<div class="history-card account-reservation">
+    <div class="h-top"><span class="h-store">${esc(t.storeName || '壽司郎')}</span><span class="h-status pending">${t.unverified ? '狀態待確認' : '等候中'}</span></div>
+    ${t.ticketNo ? `<div class="h-ticket">#${esc(t.ticketNo)}</div>` : ''}
+    <div class="h-detail" style="color:var(--success);font-weight:600">報到代碼: ${esc(t.checkinCode)}</div>
+    <div class="h-detail">${esc(t.adult)} 大 ${esc(t.child)} 小${t.wait != null ? ` | 預估等候 ${esc(t.wait)} 分` : ''}</div>
+    <div class="m-actions"><button class="btn btn-danger btn-sm" onclick="cancelReservation('${escJs(t.ticketId)}','${escJs(t.storeid)}','號碼')">取消號碼</button></div>
+  </div>`;
 }
 
 function reservationCard(r) {
@@ -1167,14 +1207,10 @@ function reservationCard(r) {
   </div>`;
 }
 
-async function cancelReservation(ticketId, storeid) {
+async function cancelReservation(ticketId, storeid, label = '預約') {
   if (!state.sessionId || !ticketId) return;
-  if (!confirm('取消預約？')) return;
-  await fetch('/api/ticket/cancel', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ sessionId: state.sessionId, ticketId, storeid }),
-  });
+  if (!confirm(`取消${label}？`)) return;
+  await requestTicketCancel(ticketId, storeid);
   renderHistory();
 }
 
@@ -1197,9 +1233,9 @@ async function renderMonitor() {
         </div>
         ${canAutoReserve ? `<div class="m-topic"><span>自動抽號(立即前往)</span><span class="m-topic-value">${m.autoTicket ? '🎟️ 開啟' : '關閉'}</span></div>
         <div class="m-topic"><span>自動訂位</span><span class="m-topic-value">${m.autoReserve ? `🤖 開啟（早 ${esc(m.earlyWindow)} 分～晚 ${esc(m.lateWindow)} 分）` : '關閉'}</span></div>` : ''}
-        ${m.ticket ? `<div class="m-topic"><span>號碼 ${esc(m.ticket.ticketNo)}｜報到代碼</span><span class="m-topic-value">${esc(m.ticket.checkinCode)}</span></div>
+        ${m.ticket && m.status === 'ticketed' ? `<div class="m-topic"><span>號碼 ${esc(m.ticket.ticketNo)}｜報到代碼</span><span class="m-topic-value">${esc(m.ticket.checkinCode)}</span></div>
         <div class="m-updated">預估等候 ${esc(m.ticket.wait)} 分，如不前往請到「紀錄」頁取消</div>` : ''}
-        ${m.reservation ? `<div class="m-topic"><span>${esc(m.reservation.time.replace(/(\d{2})(\d{2})\d{2}/, '$1:$2'))} 報到代碼</span><span class="m-topic-value">${esc(m.reservation.checkinCode)}</span></div>
+        ${m.reservation && m.status === 'reserved' ? `<div class="m-topic"><span>${esc(m.reservation.time.replace(/(\d{2})(\d{2})\d{2}/, '$1:$2'))} 報到代碼</span><span class="m-topic-value">${esc(m.reservation.checkinCode)}</span></div>
         <div class="m-updated">如需取消預約，請到「紀錄」頁</div>` : ''}
         <div class="m-topic"><span>通知 Topic</span><span class="m-topic-value">ntfy.sh/${esc(m.ntfyTopic || '未提供')}</span></div>
         ${m.logs && m.logs.length ? `<div class="logs" style="margin-top:10px;max-height:100px">${m.logs.slice(-3).map(l=>`<div class="log-entry">${esc(l)}</div>`).join('')}</div>` : ''}

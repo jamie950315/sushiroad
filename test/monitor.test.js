@@ -73,6 +73,13 @@ function addSession(sessionId, email) {
   });
 }
 
+// Other tests leave active records in the database, so stop every timer before restoring over them.
+function restoreMonitors() {
+  for (const monitor of monitors.values()) clearInterval(monitor.intervalId);
+  monitors.clear();
+  restorePersistedMonitors();
+}
+
 async function removeMonitor(monitorId) {
   const monitor = monitors.get(monitorId);
   if (monitor?.intervalId) clearInterval(monitor.intervalId);
@@ -509,7 +516,7 @@ test('a monitor that expired while the service was down still sends its failure 
   clearInterval(monitor.intervalId);
   monitors.delete(id);
 
-  restorePersistedMonitors();
+  restoreMonitors();
   const restored = monitors.get(id);
   assert.notEqual(restored.status, 'failed');
   restored.targetAt -= 2 * 60000;
@@ -660,4 +667,164 @@ test('guest monitors cannot enable auto-ticket', { concurrency: false }, async (
     storeid: 123, storeName: '測試店', ...futureTarget(), ntfyTopic: 'g-tk', autoTicket: true,
   }, { Authorization: `Bearer ${'b'.repeat(43)}` });
   assert.equal(created.status, 403);
+});
+
+const minutesFromNow = minutes => Date.now() + minutes * 60000;
+const ticketBody = (body, extra = {}) => ({ ticketId: 700001, number: '12', wait: 20, status: 'WAITING', storeId: String(body.storeid), _guid: body.guid, ...extra });
+
+test('a rejected auto-ticket is retried and the user is told to act after three rejections', { concurrency: false }, async () => {
+  const api = goNowMock({ newticket: () => ({ data: { code: 'E999' }, status: 500 }) });
+  const id = await createTicketMonitor('tk-retry', api);
+  const m = monitors.get(id);
+  assert.equal(m.status, 'monitoring');
+  await checkAndNotify(id);
+  assert.equal(m.status, 'monitoring');
+  assert.equal(m.ticketRejections, 2);
+  await checkAndNotify(id);
+  assert.equal(m.status, 'notified');
+  assert.equal(api.posts.length, 3);
+  assert.match(api.payloads.at(-1).message, /自動抽號未成功：E999/);
+  await removeMonitor(id);
+});
+
+test('a rejected auto-ticket notifies at once when the next poll would miss the window', { concurrency: false }, async () => {
+  const api = goNowMock({ store: { wait: 0 }, newticket: () => ({ data: { code: 'E999' }, status: 500 }) });
+  const id = await createTicketMonitor('tk-last', api, { lateWindow: 0, pollInterval: 300 });
+  assert.equal(api.posts.length, 1);
+  assert.equal(monitors.get(id).status, 'notified');
+  await removeMonitor(id);
+});
+
+test('early and late windows bound the estimated seating time', { concurrency: false }, async () => {
+  const api = goNowMock({ store: { wait: 40 } });
+  const id = await createTicketMonitor('tk-window', api, { ...futureTarget(120), earlyWindow: 20, lateWindow: 5 });
+  const m = monitors.get(id);
+  m.targetAt = minutesFromNow(61);
+  await checkAndNotify(id);
+  assert.equal(api.posts.length, 0);
+  m.targetAt = minutesFromNow(59);
+  await checkAndNotify(id);
+  assert.equal(api.posts.length, 1);
+  assert.equal(m.status, 'ticketed');
+  await removeMonitor(id);
+});
+
+test('a queue that is already too long sends one warning and keeps monitoring', { concurrency: false }, async () => {
+  const api = goNowMock({ store: { wait: 60 } });
+  const id = await createTicketMonitor('tk-late', api, { ...futureTarget(120), earlyWindow: 10, lateWindow: 5 });
+  const m = monitors.get(id);
+  m.targetAt = minutesFromNow(50);
+  await checkAndNotify(id);
+  await checkAndNotify(id);
+  const warnings = api.payloads.filter(p => /可能趕不上/.test(p.title));
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0].message, /晚 10 分鐘/);
+  assert.equal(m.status, 'monitoring');
+  assert.equal(api.posts.length, 0);
+  await removeMonitor(id);
+});
+
+test('a ticket stops same-meal monitors of the account but not other meals or accounts', { concurrency: false }, async () => {
+  const api = goNowMock({ store: { wait: 60 } });
+  const far = futureTarget(180);
+  const ids = [];
+  for (const [session, extra] of [['tk-same', {}], ['tk-same', {}], ['tk-same', {}], ['tk-other', {}]]) {
+    ids.push(await createTicketMonitor(session, api, { ...far, ...extra }));
+  }
+  const [first, sameMeal, otherMeal, otherAccount] = ids.map(id => monitors.get(id));
+  first.targetAt = sameMeal.targetAt = otherAccount.targetAt = minutesFromNow(60);
+  otherMeal.targetAt = minutesFromNow(60 + 4 * 60);
+  await Promise.all([checkAndNotify(first.monitorId), checkAndNotify(sameMeal.monitorId)]);
+  assert.equal(api.posts.length, 1);
+  assert.deepEqual([first.status, sameMeal.status].sort(), ['cancelled', 'ticketed']);
+  assert.ok(['waiting', 'monitoring'].includes(otherMeal.status));
+  assert.ok(['waiting', 'monitoring'].includes(otherAccount.status));
+  assert.match(api.payloads.at(-1).message, /已停止同時段的其他監控/);
+  for (const id of ids) await removeMonitor(id);
+});
+
+test('an auto-ticket is listed for its account and only reported cancelled when it is', { concurrency: false }, async () => {
+  let refuse = true;
+  const api = goNowMock({ newticket: (body, a) => {
+    const ticket = ticketBody(body);
+    a.open.push(ticket);
+    return { data: ticket };
+  } });
+  const baseFetch = global.fetch;
+  global.fetch = async (url, options) => {
+    if (!String(url).includes('/remote/cancel')) return baseFetch(url, options);
+    api.cancels.push(JSON.parse(options.body));
+    if (refuse) return new Response(JSON.stringify({ code: 'E777' }), { status: 500 });
+    api.open.length = 0;
+    return new Response(JSON.stringify({ status: 'SUCCESS' }), { status: 200 });
+  };
+  const id = await createTicketMonitor('tk-cancel', api);
+  addAccountSession('tk-stranger', 'stranger@example.com', '1');
+
+  const listed = await request('GET', '/api/tickets?sessionId=tk-cancel');
+  assert.equal(listed.body.length, 1);
+  assert.equal(listed.body[0].checkinCode, '0001');
+  assert.equal(listed.body[0].storeName, '抽號店');
+  assert.equal(listed.body[0].accountKey, undefined);
+  assert.deepEqual((await request('GET', '/api/tickets?sessionId=tk-stranger')).body, []);
+  assert.equal((await request('GET', '/api/tickets?sessionId=missing')).status, 401);
+
+  const cancel = sessionId => request('POST', '/api/ticket/cancel', { sessionId, ticketId: '700001', storeid: '777' });
+  assert.equal((await cancel('tk-stranger')).status, 404);
+  assert.equal((await cancel('missing')).status, 401);
+  assert.equal(api.cancels.length, 0);
+
+  const refused = await cancel('tk-cancel');
+  assert.equal(refused.status, 502);
+  assert.match(refused.body.error, /E777/);
+  assert.equal(monitors.get(id).status, 'ticketed');
+
+  refuse = false;
+  const done = await cancel('tk-cancel');
+  assert.equal(done.status, 200);
+  assert.equal(api.cancels.at(-1).ticketId, 700001);
+  assert.ok(api.cancels.at(-1).guid);
+  assert.equal(monitors.get(id).status, 'cancelled');
+  assert.deepEqual((await request('GET', '/api/tickets?sessionId=tk-cancel')).body, []);
+  await removeMonitor(id);
+});
+
+test('a refused reservation cancellation is reported as a failure', { concurrency: false }, async () => {
+  const api = mockReservationApi({ slots: [], reserve: () => e010 });
+  const baseFetch = global.fetch;
+  global.fetch = async (url, options) => String(url).includes('/remote_auth/cancel')
+    ? new Response(JSON.stringify({ code: 'E888' }), { status: 500 })
+    : baseFetch(url, options);
+  addSession('rs-cancel', 'rs-cancel@example.com');
+  api.open.push({ TICKET_DETAIL: { ticketId: 800001, storeId: '123' } });
+  const cancel = () => request('POST', '/api/ticket/cancel', { sessionId: 'rs-cancel', ticketId: '800001', storeid: '123' });
+  assert.equal((await cancel()).status, 502);
+  api.open.length = 0;
+  assert.equal((await cancel()).status, 200);
+});
+
+test('a finished monitor is kept from the time it finished, not the time it was created', { concurrency: false }, async () => {
+  const api = goNowMock();
+  const id = await createTicketMonitor('tk-keep', api, futureTarget(120));
+  const m = monitors.get(id);
+  m.createdAt = new Date(Date.now() - 15 * 3600000).toISOString();
+  m.targetAt = minutesFromNow(3);
+  await checkAndNotify(id);
+  assert.equal(m.status, 'ticketed');
+  monitors.delete(id);
+  restoreMonitors();
+  assert.equal(monitors.get(id).ticket.ticketNo, '496');
+  await removeMonitor(id);
+});
+
+test('an unreadable database stops startup and is left untouched', () => {
+  const file = path.join(testDir, 'broken.json');
+  const content = '{"sessions":{"keep":1},"monitors":{tru';
+  fs.writeFileSync(file, content);
+  const run = require('node:child_process').spawnSync(process.execPath, ['-e', "require('./server')"], {
+    cwd: path.join(__dirname, '..'), env: { ...process.env, SUSHIROAD_DB: file }, encoding: 'utf8',
+  });
+  assert.notEqual(run.status, 0);
+  assert.match(run.stderr, /Refusing to start/);
+  assert.equal(fs.readFileSync(file, 'utf8'), content);
 });

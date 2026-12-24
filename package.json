@@ -15,7 +15,6 @@
   "dependencies": {
     "express": "^5.2.1",
     "fcm-push-receiver": "^2.2.3",
-    "push-receiver": "^2.1.1",
     "uuid": "^13.0.0"
   }
 }

@@ -19,6 +19,10 @@ const MAX_MONITOR_LOGS = 100;
 const MAX_RESERVE_REJECTIONS = 3;
 const DONE_MONITOR_STATUSES = ['notified', 'reserved', 'ticketed', 'failed', 'cancelled'];
 const MAX_TICKET_REJECTIONS = 3;
+const FINISHED_MONITOR_TTL_MS = 12 * 3600 * 1000;
+// Monitors of one account this close together are for the same meal.
+const SAME_MEAL_MS = 3 * 3600 * 1000;
+const CLOSED_TICKET_STATUSES = ['CANCELLED', 'SEATED'];
 // Firebase config for the Sushiro TW app, from its decompiled strings.xml.
 // Used only to obtain an FCM registration id that /remote/newticket requires.
 const FIREBASE_CONFIG = {
@@ -73,7 +77,7 @@ const monitorStoreCache = {
 
 // --- Lightweight file DB ---
 function createEmptyDb() {
-  return { version: 3, sessions: {}, monitors: {}, reservations: {}, settings: {}, device: null };
+  return { version: 3, sessions: {}, monitors: {}, reservations: {}, tickets: {}, settings: {}, device: null };
 }
 
 function loadDb() {
@@ -85,12 +89,13 @@ function loadDb() {
       sessions: parsed.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {},
       monitors: parsed.monitors && typeof parsed.monitors === 'object' ? parsed.monitors : {},
       reservations: parsed.reservations && typeof parsed.reservations === 'object' ? parsed.reservations : {},
+      tickets: parsed.tickets && typeof parsed.tickets === 'object' ? parsed.tickets : {},
       settings: parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : {},
       device: parsed.device && typeof parsed.device === 'object' ? parsed.device : null,
     };
   } catch (err) {
-    console.error(`Failed to load DB: ${err.message}`);
-    return createEmptyDb();
+    // Starting empty would overwrite every login, monitor, and setting on the next save.
+    throw new Error(`Refusing to start: ${DB_PATH} is unreadable and was left untouched (${err.message})`);
   }
 }
 
@@ -100,7 +105,8 @@ function saveDb() {
   const dbDir = path.dirname(DB_PATH);
   fs.mkdirSync(dbDir, { recursive: true, mode: 0o700 });
   const tmpPath = `${DB_PATH}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(db, null, 2), { mode: 0o600 });
+  // Flush before the rename so a power loss cannot leave a truncated database behind.
+  fs.writeFileSync(tmpPath, JSON.stringify(db, null, 2), { mode: 0o600, flush: true });
   fs.chmodSync(tmpPath, 0o600);
   fs.renameSync(tmpPath, DB_PATH);
   fs.chmodSync(DB_PATH, 0o600);
@@ -219,10 +225,11 @@ function guestOwnerId(token) {
 }
 
 function persistMonitor(m) {
+  if (DONE_MONITOR_STATUSES.includes(m.status)) m.finishedAt ??= new Date().toISOString();
   const fields = [
     'monitorId', 'storeid', 'storeName', 'adult', 'child', 'targetDate', 'targetTime', 'ntfyTopic',
     'ownerType', 'ownerId', 'earlyWindow', 'lateWindow', 'pollInterval', 'targetAt',
-    'status', 'lastWait', 'createdAt', 'logs',
+    'status', 'lastWait', 'createdAt', 'finishedAt', 'lateWarned', 'logs',
     'autoReserve', 'declinedSlots', 'pendingReservation', 'reserveRejections', 'reservation',
     'autoTicket', 'pendingTicket', 'ticket', 'ticketRejections',
   ];
@@ -244,6 +251,17 @@ function persistReservation(account, ticket) {
     ...ticket,
     accountKey: account,
     updatedAt: new Date().toISOString(),
+  };
+  saveDb();
+}
+
+function persistTicket(m, ticket) {
+  db.tickets[String(ticket.ticketId)] = {
+    ...ticket,
+    storeName: m.storeName,
+    adult: m.adult,
+    child: m.child,
+    accountKey: m.ownerId,
   };
   saveDb();
 }
@@ -798,37 +816,78 @@ app.get('/api/reservations', async (req, res) => {
   }
 });
 
+// Go-now tickets taken by auto-ticket. Finished ones are dropped once Sushiro no longer lists them.
+app.get('/api/tickets', async (req, res) => {
+  const auth = getSessionAuth(req.query.sessionId);
+  if (!auth) return res.status(401).json({ error: 'Session expired' });
+  const owned = Object.values(db.tickets).filter(t => t.accountKey === auth.accountKey);
+  const tickets = await Promise.all(owned.map(async ({ accountKey: _owner, ...ticket }) => {
+    try {
+      const live = await findGoNowTicket(ticket.guid, ticket.storeid);
+      if (live) return { ...ticket, wait: live.wait, status: live.status };
+      delete db.tickets[String(ticket.ticketId)];
+      return null;
+    } catch {
+      // Keep showing the check-in code while Sushiro is unreachable.
+      return { ...ticket, unverified: true };
+    }
+  }));
+  if (tickets.includes(null)) saveDb();
+  res.json(tickets.filter(Boolean));
+});
+
+async function isReservationOpen(auth, ticketId) {
+  const check = await sushiroFetch(`/remote_auth/opentickets?region=${REGION}`, { headers: auth.headers });
+  if (check.status !== 200 || !Array.isArray(check.data?.RESERVATIONS)) throw new Error(`無法確認取消結果 (HTTP ${check.status})`);
+  return check.data.RESERVATIONS.some(r => String(r.TICKET_DETAIL?.ticketId) === String(ticketId)
+    && !CLOSED_TICKET_STATUSES.includes(r.TICKET_DETAIL?.status));
+}
+
 app.post('/api/ticket/cancel', async (req, res) => {
   try {
-    const { guid, ticketNo, ticketId, storeid, sessionId } = req.body;
-    if (sessionId) {
-      const auth = getSessionAuth(sessionId);
-      if (auth) {
-        const body = { region: REGION };
-        if (ticketId) body.ticketId = ticketId;
-        if (guid) body.guid = guid;
-        if (ticketNo) body.ticketNo = ticketNo;
-        if (storeid) body.storeid = storeid;
-        const result = await sushiroFetch('/remote_auth/cancel', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...auth.headers },
-          body: JSON.stringify(body),
-        });
-        markReservationCancelled(auth.accountKey, ticketId);
-        return res.json(result.data);
+    const { ticketId, storeid, sessionId } = req.body || {};
+    const auth = getSessionAuth(sessionId);
+    if (!auth) return res.status(401).json({ error: '登入已過期，請重新登入' });
+    if (!ticketId) return res.status(400).json({ error: 'ticketId required' });
+
+    const ticket = db.tickets[String(ticketId)];
+    if (ticket && ticket.accountKey !== auth.accountKey) return res.status(404).json({ error: 'Not found' });
+    const result = ticket
+      ? await sushiroFetch('/remote/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ticketId: ticket.ticketId, guid: ticket.guid, storeid: ticket.storeid, region: REGION }),
+      })
+      : await sushiroFetch('/remote_auth/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...auth.headers },
+        body: JSON.stringify({ region: REGION, ticketId, ...(storeid ? { storeid } : {}) }),
+      });
+
+    // Anything but an explicit success is checked against the live list before it is reported.
+    if (result.data?.status !== 'SUCCESS') {
+      const stillOpen = ticket
+        ? await findGoNowTicket(ticket.guid, ticket.storeid)
+        : await isReservationOpen(auth, ticketId);
+      if (stillOpen) {
+        const reason = result.data?.message || result.data?.code || `HTTP ${result.status}`;
+        return res.status(502).json({ error: `壽司郎沒有接受取消 (${reason})` });
       }
     }
-    const body = { region: REGION };
-    if (ticketId) body.ticketId = ticketId;
-    if (guid) body.guid = guid;
-    if (ticketNo) body.ticketNo = ticketNo;
-    if (storeid) body.storeid = storeid;
-    const result = await sushiroFetch('/remote/cancel', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    res.json(result.data);
+
+    if (ticket) {
+      delete db.tickets[String(ticketId)];
+      saveDb();
+    } else {
+      markReservationCancelled(auth.accountKey, ticketId);
+    }
+    for (const m of monitors.values()) {
+      if (m.ownerId !== auth.accountKey || String((m.ticket || m.reservation)?.ticketId) !== String(ticketId)) continue;
+      m.status = 'cancelled';
+      monitorLog(m, ticket ? '號碼已取消' : '預約已取消');
+      persistMonitor(m);
+    }
+    res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1065,6 +1124,32 @@ function pickReservableSlot(m, slots) {
     .sort((a, b) => Math.abs(a.startAt - m.targetAt) - Math.abs(b.startAt - m.targetAt))[0] || null;
 }
 
+function sameMealMonitors(m) {
+  return [...monitors.values()].filter(other => other !== m
+    && other.ownerType === m.ownerType && other.ownerId === m.ownerId
+    && !DONE_MONITOR_STATUSES.includes(other.status)
+    && Math.abs(other.targetAt - m.targetAt) <= SAME_MEAL_MS);
+}
+
+// Callers set their own pending marker in the same tick, so two monitors never book at once.
+function sameMealBookingPending(m) {
+  const blocked = sameMealMonitors(m).some(other => other.pendingReservation || other.pendingTicket);
+  if (blocked) monitorLog(m, '同時段的另一筆監控正在訂位或抽號，這一輪先等待');
+  return blocked;
+}
+
+// Returns a notification line naming the monitors that were stopped.
+function stopSameMealMonitors(m) {
+  const stopped = sameMealMonitors(m);
+  for (const other of stopped) {
+    clearInterval(other.intervalId);
+    other.status = 'cancelled';
+    monitorLog(other, `${m.storeName} 已訂到位或抽到號，自動停止這筆監控`);
+    persistMonitor(other);
+  }
+  return stopped.length ? `\n🛑 已停止同時段的其他監控：${stopped.map(o => `${o.storeName} ${o.targetTime}`).join('、')}` : '';
+}
+
 async function notifyMonitor(m, notification) {
   try {
     await sendNtfyNotification(m.ntfyTopic, notification);
@@ -1083,9 +1168,10 @@ async function completeAutoReserve(m, reservation) {
   monitorLog(m, `自動訂位成功：${date} ${time}，報到代碼 ${reservation.checkinCode}`);
   // Save before notifying so a restart can never book twice.
   if (monitors.has(m.monitorId)) persistMonitor(m);
+  const stopped = stopSameMealMonitors(m);
   await notifyMonitor(m, {
     title: `壽司郎 ${m.storeName} - 自動訂位成功！`,
-    message: `🎉 ${m.storeName}\n📅 ${date} ${time}\n👥 ${m.adult}大${m.child}小\n🎫 號碼牌 ${reservation.ticketNo ?? '---'}\n🔑 報到代碼 ${reservation.checkinCode}`,
+    message: `🎉 ${m.storeName}\n📅 ${date} ${time}\n👥 ${m.adult}大${m.child}小\n🎫 號碼牌 ${reservation.ticketNo ?? '---'}\n🔑 報到代碼 ${reservation.checkinCode}${stopped}`,
     priority: 5,
     tags: ['sushi', 'tada'],
   });
@@ -1134,7 +1220,8 @@ async function tryAutoReserve(m) {
   }
 
   // The monitor may have been cancelled or switched off while slots were loading.
-  if (!monitors.has(m.monitorId) || !m.autoReserve) return false;
+  if (!monitors.has(m.monitorId) || !m.autoReserve || DONE_MONITOR_STATUSES.includes(m.status)) return false;
+  if (sameMealBookingPending(m)) return false;
 
   const wanted = { storeid: m.storeid, date: slot.date, time: slot.start };
   m.pendingReservation = wanted;
@@ -1206,8 +1293,10 @@ function normalizeGoNowTicket(detail, guid, storeid) {
 
 async function findGoNowTicket(guid, storeid) {
   const ot = await sushiroFetch(`/remote/opentickets?guid=${guid}&region=${REGION}`);
+  if (ot.status !== 200) throw new Error(`無法確認號碼狀態 (HTTP ${ot.status})`);
   const list = Array.isArray(ot.data?.TICKETS) ? ot.data.TICKETS : [];
-  const found = list.map(x => x.TICKET_DETAIL || x).find(x => String(x.storeId || x.storeid) === String(storeid));
+  const found = list.map(x => x.TICKET_DETAIL || x)
+    .find(x => String(x.storeId || x.storeid) === String(storeid) && !CLOSED_TICKET_STATUSES.includes(x.status));
   return found ? normalizeGoNowTicket(found, guid, storeid) : null;
 }
 
@@ -1219,58 +1308,75 @@ async function completeAutoTicket(m, ticket) {
   monitorLog(m, `自動抽號成功：號碼 ${ticket.ticketNo}，報到代碼 ${ticket.checkinCode}，等候約 ${ticket.wait ?? '?'} 分`);
   // Save before notifying so a restart can never take a second ticket.
   if (monitors.has(m.monitorId)) persistMonitor(m);
+  persistTicket(m, ticket);
+  const stopped = stopSameMealMonitors(m);
   await notifyMonitor(m, {
     title: `壽司郎 ${m.storeName} - 已自動抽號！`,
-    message: `🎟️ ${m.storeName}\n🔢 號碼 ${ticket.ticketNo}\n🔑 報到代碼 ${ticket.checkinCode}\n⏱️ 預估等候 ${ticket.wait ?? '?'} 分\n👥 ${m.adult}大${m.child}小\n\n叫號前請抵達店內帶位台輸入報到代碼。如不前往，請到「紀錄」頁取消。`,
+    message: `🎟️ ${m.storeName}\n🔢 號碼 ${ticket.ticketNo}\n🔑 報到代碼 ${ticket.checkinCode}\n⏱️ 預估等候 ${ticket.wait ?? '?'} 分\n👥 ${m.adult}大${m.child}小\n\n叫號前請抵達店內帶位台輸入報到代碼。如不前往，請到「紀錄」頁取消。${stopped}`,
     priority: 5,
     tags: ['sushi', 'ticket'],
   });
 }
 
-async function stopAutoTicket(m, reason) {
+function stopAutoTicket(m, reason) {
   m.autoTicket = false;
   monitorLog(m, `自動抽號已停止：${reason}`);
-  await notifyMonitor(m, {
-    title: `壽司郎 ${m.storeName} - 自動抽號已停止`,
-    message: `⚠️ ${reason}\n📡 等候時間監控仍會繼續。排除問題後，可在監控頁重新開啟自動抽號。`,
-    priority: 4,
-    tags: ['sushi', 'warning'],
-  });
 }
 
-// Warns once per unconfirmed booking; the flag is persisted with pendingReservation.
+// Warns once per unconfirmed booking; the flag is persisted with the pending marker.
 async function holdAutoTicket(m, waitMinutes) {
-  monitorLog(m, '訂位結果尚未確認，暫緩自動抽號');
-  if (m.pendingReservation.holdNotified) return;
-  m.pendingReservation.holdNotified = true;
+  const pending = m.pendingReservation || m.pendingTicket;
+  const action = m.pendingReservation ? '訂位' : '抽號';
+  monitorLog(m, `${action}結果尚未確認，暫緩自動抽號`);
+  if (pending.holdNotified) return;
+  pending.holdNotified = true;
   await notifyMonitor(m, {
-    title: `壽司郎 ${m.storeName} - 訂位結果待確認`,
-    message: `⚠️ 剛才的訂位可能已成功，但暫時無法確認，已先暫緩自動抽號以免重複。\n⏱️ 目前等候 ${waitMinutes} 分鐘\n📡 系統會繼續確認。請同時打開壽司郎 APP 查看預約，若沒有預約，可自行按「立即前往」抽號。`,
+    title: `壽司郎 ${m.storeName} - ${action}結果待確認`,
+    message: `⚠️ 剛才的${action}可能已成功，但暫時無法確認，已先暫緩自動抽號以免重複。\n⏱️ 目前等候 ${waitMinutes} 分鐘\n📡 系統會繼續確認。請同時打開壽司郎 APP 查看，若沒有預約或號碼，可自行按「立即前往」抽號。`,
     priority: 5,
     tags: ['sushi', 'warning'],
   });
 }
 
-// Takes a live-queue ticket now. Returns true once the monitor holds a ticket.
-async function takeAutoTicket(m) {
-  const auth = getAccountAuth(m.ownerId);
-  const customerid = auth?.session?.customerId;
-  if (!customerid) { await stopAutoTicket(m, '帳號已登出，請重新登入'); return false; }
+// A previous attempt may have taken a ticket even though its response was lost.
+async function recoverPendingTicket(m) {
+  if (!m.pendingTicket) return false;
+  const existing = await findGoNowTicket(m.pendingTicket.guid, m.storeid);
+  if (existing) {
+    await completeAutoTicket(m, existing);
+    return true;
+  }
+  m.pendingTicket = null;
+  return false;
+}
 
-  // A previous attempt may have taken a ticket even though its response was lost.
-  if (m.pendingTicket) {
-    const existing = await findGoNowTicket(m.pendingTicket.guid, m.storeid);
-    if (existing) { await completeAutoTicket(m, existing); return true; }
-    m.pendingTicket = null;
+function rejectAutoTicket(m, reason) {
+  m.ticketRejections = (m.ticketRejections || 0) + 1;
+  monitorLog(m, `抽號未成功: ${reason}`);
+  if (m.ticketRejections >= MAX_TICKET_REJECTIONS) stopAutoTicket(m, `${MAX_TICKET_REJECTIONS} 次抽號失敗 (${reason})`);
+  return { done: false, reason };
+}
+
+// Takes a live-queue ticket now. `done` means this poll needs nothing further;
+// otherwise `reason` explains the failure, and autoTicket turns off when retrying is pointless.
+async function takeAutoTicket(m) {
+  const customerid = getAccountAuth(m.ownerId)?.session?.customerId;
+  if (!customerid) {
+    const reason = '帳號已登出，請重新登入';
+    stopAutoTicket(m, reason);
+    return { done: false, reason };
   }
 
   let dev;
   try {
     dev = await getDeviceCredential();
   } catch (err) {
-    monitorLog(m, `取得推播憑證失敗: ${err.message}`);
-    return false;
+    return rejectAutoTicket(m, `取得推播憑證失敗: ${err.message}`);
   }
+
+  // The monitor may have been cancelled or switched off while the credential was loading.
+  if (!monitors.has(m.monitorId) || !m.autoTicket || DONE_MONITOR_STATUSES.includes(m.status)) return { done: true };
+  if (sameMealBookingPending(m)) return { done: true };
 
   const guid = uuidv4();
   m.pendingTicket = { guid, storeid: m.storeid };
@@ -1286,14 +1392,27 @@ async function takeAutoTicket(m) {
   });
   const ticket = normalizeGoNowTicket(result.data?.TICKET_DETAIL || result.data, guid, m.storeid)
     || await findGoNowTicket(guid, m.storeid);
-  if (ticket) { await completeAutoTicket(m, ticket); return true; }
+  if (ticket) {
+    await completeAutoTicket(m, ticket);
+    return { done: true };
+  }
 
   m.pendingTicket = null;
-  m.ticketRejections = (m.ticketRejections || 0) + 1;
-  const reason = result.data?.message || result.data?.code || `HTTP ${result.status}`;
-  monitorLog(m, `抽號未成功: ${reason}`);
-  if (m.ticketRejections >= MAX_TICKET_REJECTIONS) await stopAutoTicket(m, `連續 ${MAX_TICKET_REJECTIONS} 次抽號失敗 (${reason})`);
-  return false;
+  return rejectAutoTicket(m, result.data?.message || result.data?.code || `HTTP ${result.status}`);
+}
+
+// Warns once while there is still time to choose another plan.
+async function warnTooLate(m, waitMinutes, minutesUntilTarget) {
+  m.lateWarned = true;
+  const lateBy = Math.round(waitMinutes - minutesUntilTarget);
+  monitorLog(m, `目前排隊太長，預估會比目標晚 ${lateBy} 分鐘入座`);
+  persistMonitor(m);
+  await notifyMonitor(m, {
+    title: `壽司郎 ${m.storeName} - 可能趕不上`,
+    message: `⏳ 目前等候 ${waitMinutes} 分鐘，現在抽號預估會比目標晚 ${lateBy} 分鐘入座\n📅 目標 ${m.targetDate} ${m.targetTime}（最多可晚 ${m.lateWindow ?? 5} 分鐘）\n📡 監控會繼續，排隊縮短到範圍內時仍會${m.autoTicket ? '自動抽號' : '通知您'}。若可接受較晚入座，請現在自行打開壽司郎 APP 抽號，並取消這筆監控。`,
+    priority: 5,
+    tags: ['sushi', 'hourglass_flowing_sand'],
+  });
 }
 
 async function failMonitor(m) {
@@ -1323,16 +1442,16 @@ async function checkAndNotify(monitorId) {
   m.isRunning = true;
 
   // Slots can open while the store is closed, so this runs before the wait-time check.
-  let reservationUnconfirmed = false;
+  let bookingUnconfirmed = false;
   try {
-    if (await tryAutoReserve(m)) {
+    if (await recoverPendingTicket(m) || await tryAutoReserve(m)) {
       m.isRunning = false;
       if (monitors.has(monitorId)) persistMonitor(m);
       return;
     }
   } catch (err) {
     monitorLog(m, `自動訂位檢查失敗: ${err.message}`);
-    reservationUnconfirmed = Boolean(m.pendingReservation);
+    bookingUnconfirmed = Boolean(m.pendingReservation || m.pendingTicket);
   }
 
   const now = new Date();
@@ -1352,6 +1471,8 @@ async function checkAndNotify(monitorId) {
 
     const stores = await getMonitorStores();
     const store = stores.find(s => s.id === m.storeid);
+    // Another monitor of the same meal may have stopped this one while the list was loading.
+    if (DONE_MONITOR_STATUSES.includes(m.status)) return;
 
     if (!store) { m.logs.push(`[${ts}] 找不到店面`); if (m.logs.length > MAX_MONITOR_LOGS) m.logs.shift(); return; }
 
@@ -1384,10 +1505,8 @@ async function checkAndNotify(monitorId) {
       notifyMessage = `🍣 ${store.name}\n🎉 目前無需等候，直接去吃！\n👥 ${m.adult}大${m.child}小\n⏱️ 目標時間 ${m.targetDate || ''} ${m.targetTime}，約 ${arriveIn} 分鐘後`;
       m.logs.push(`[${ts}] 無人排隊，直接去吃！(目標 ${arriveIn}分後)`);
     } else if (waitMinutes > 0) {
-      // Has queue — check if now + wait ≈ target
-      const lowerBound = waitMinutes - earlyMin;
-      const upperBound = waitMinutes + lateMin;
-      if (minutesUntilTarget <= upperBound && minutesUntilTarget >= Math.max(lowerBound, -lateMin)) {
+      // Has queue — seated at now + wait, which must fall inside the early/late window
+      if (minutesUntilTarget <= waitMinutes + earlyMin && minutesUntilTarget >= waitMinutes - lateMin) {
         shouldNotify = true;
         const arriveIn = Math.round(waitMinutes);
         notifyTitle = `壽司郎 ${store.name} - 現在去抽號！`;
@@ -1399,12 +1518,15 @@ async function checkAndNotify(monitorId) {
     if (shouldNotify && m.autoTicket) {
       if (!monitors.has(monitorId) || m.status === 'cancelled') return;
       // The booking may exist, so hold the ticket until a later poll can confirm it.
-      if (reservationUnconfirmed) {
+      if (bookingUnconfirmed) {
         await holdAutoTicket(m, waitMinutes);
         return;
       }
-      if (await takeAutoTicket(m)) return;
-      // Auto-ticket failed but monitoring continues; fall through to notify instead.
+      const attempt = await takeAutoTicket(m);
+      if (attempt.done) return;
+      // Retry on the next poll if it still falls inside the window; otherwise tell the user to act.
+      if (m.autoTicket && minutesUntilTarget - m.pollInterval / 60 >= waitMinutes - lateMin) return;
+      notifyMessage += `\n\n⚠️ 自動抽號未成功：${attempt.reason}`;
     }
 
     if (shouldNotify) {
@@ -1426,6 +1548,8 @@ async function checkAndNotify(monitorId) {
       clearInterval(m.intervalId);
     } else if (minutesUntilTarget < -Math.max(5, lateMin)) {
       await failMonitor(m);
+    } else if (!m.lateWarned && waitMinutes > 0 && minutesUntilTarget < waitMinutes - lateMin) {
+      await warnTooLate(m, waitMinutes, minutesUntilTarget);
     }
   } catch (err) {
     m.logs.push(`[${ts}] 錯誤: ${err.message}`);
@@ -1443,7 +1567,7 @@ const cleanupInterval = setInterval(() => {
     if (session.expiresAt < now) deleteSessionByStorageKey(storageKey);
   }
   for (const [id, m] of monitors) {
-    if (new Date(m.createdAt).getTime() < now - 12 * 3600 * 1000 && DONE_MONITOR_STATUSES.includes(m.status)) {
+    if (DONE_MONITOR_STATUSES.includes(m.status) && new Date(m.finishedAt ?? m.createdAt).getTime() < now - FINISHED_MONITOR_TTL_MS) {
       clearInterval(m.intervalId);
       monitors.delete(id);
       deletePersistedMonitor(id);
@@ -1468,8 +1592,8 @@ function restorePersistedMonitors() {
     }
 
     const isDone = DONE_MONITOR_STATUSES.includes(record.status);
-    const createdAt = new Date(record.createdAt).getTime();
-    if (isDone && Number.isFinite(createdAt) && createdAt < now - 12 * 3600 * 1000) {
+    const finishedAt = new Date(record.finishedAt ?? record.createdAt).getTime();
+    if (isDone && Number.isFinite(finishedAt) && finishedAt < now - FINISHED_MONITOR_TTL_MS) {
       delete db.monitors[id];
       continue;
     }
