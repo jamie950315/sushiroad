@@ -7,6 +7,7 @@ A web-based reservation and wait-time monitoring tool for **Sushiro Taiwan (壽�
 - **Store Browser** — Browse all 56 Taiwan Sushiro locations with real-time queue status, geolocation-based distance sorting (auto-saved), and search
 - **Smart Reservation** — Input your desired dining time; the system checks for available slots within ±15 minutes and lets you pick, or falls back to monitoring mode
 - **Wait-Time Monitoring** — When no reservation slot is available, monitors the store's queue in real-time and sends a push notification via [ntfy.sh](https://ntfy.sh) when it's the optimal time to take a ticket in the app
+- **Automatic Reservation While Monitoring** — For logged-in accounts, each monitor also watches for released reservation slots and books the closest one inside your early/late window, then sends the check-in code via ntfy.sh. It can be switched on or off per monitor
 - **Explicit Date and Time** — Select the intended dining date and time; past targets and targets sooner than the current queue are rejected instead of being silently moved to tomorrow
 - **Cross-Device Account Sync** — Active reservations, monitors, and user settings are tied to the logged-in Sushiro account, so another device signed into the same account can view, cancel, and reuse the same configuration
 - **Shared Monitor Polling** — Active monitors share one store-list fetch per 30 seconds to reduce external API traffic
@@ -41,10 +42,13 @@ User selects store + time (e.g. 14:30)
        Reserve    Start monitor
                       │
                       ▼
-              Poll wait time
-              every 30-120s
-              (shared cache)
+              Poll every 30-120s
                       │
+                      ▼
+              Slot released within
+              early/late window? ──yes──▶ Reserve + notify
+              (accounts only)
+                      │ no
                       ▼
               wait + now ≈ target?
               (configurable window)
@@ -130,9 +134,9 @@ Add to `/etc/cloudflared/config.yml`:
 | Setting | Default | Description |
 |---------|---------|-------------|
 | ntfy Topic | `{email-prefix}-sushiroad` | Auto-generated on login, customizable |
-| 允許提早 | 10 min | How many minutes early is acceptable |
-| 允許遲到 | 5 min | How many minutes late is acceptable |
-| 監控間隔 | 60s | How often to check wait times |
+| 允許提早 | 10 min | How many minutes early is acceptable, including for automatic reservations |
+| 允許遲到 | 5 min | How many minutes late is acceptable, including for automatic reservations |
+| 監控間隔 | 60s | How often to check wait times and released slots |
 | 店鋪刷新 | 60s | How often to refresh store list |
 | 地理位置 | Auto-saved | GPS coordinates persisted across sessions |
 

@@ -46,6 +46,11 @@ No build step. Tests run with Node's built-in test runner. Static files are serv
 - Each monitor polls store wait time at configurable intervals (30-300s)
 - Configurable early/late window (how many minutes early or late is acceptable)
 - Notification logic: `wait=0` → "go eat directly", `wait>0 && now+wait≈target` → "go take ticket"
+- Account monitors carry `autoReserve`: each poll first checks `reservationtimeslots` and books the available slot closest to the target inside the early/late window, even while the store is closed; the wait-time notification remains active until then
+- Auto-reserve uses the newest live session of the owning account; guests can never enable it, and monitors created before this feature stay off until toggled via `PATCH /api/monitor/:id`
+- Slots the user declined in the slot picker are stored in `declinedSlots` and never auto-booked
+- `pendingReservation` is persisted before the booking POST and checked against `opentickets` on the next poll, so a lost response or restart does not double-book
+- E052, an authentication failure, a logged-out account, or 3 rejected bookings turn auto-reserve off with a notification; monitoring continues
 - ntfy.sh notifications use JSON API to support UTF-8 titles
 - Auto-generates ntfy topic from user email on login (first 8 chars + `-sushiroad`)
 - Guests can use notification-only monitoring with a device token stored in localStorage

@@ -258,3 +258,129 @@ test('Taipei target timestamps validate calendar dates and cross midnight explic
   const afterMidnight = targetTimestamp('2027-01-01', '00:10');
   assert.equal((afterMidnight - beforeMidnight) / 60000, 12);
 });
+
+// 15-minute-aligned target, matching the slot grid of the upstream API.
+function slotTarget() {
+  const targetAt = Math.ceil((Date.now() + 24 * 3600000) / 900000) * 900000;
+  const local = offset => new Date(targetAt + offset * 60000 + 8 * 3600000).toISOString();
+  const slot = (offset, availability = 'AVAILABLE') => ({
+    storeId: '123',
+    date: local(offset).slice(0, 10).replace(/-/g, ''),
+    start: `${local(offset).slice(11, 16).replace(':', '')}00`,
+    end: `${local(offset + 15).slice(11, 16).replace(':', '')}00`,
+    availability,
+  });
+  return { target: { targetDate: local(0).slice(0, 10), targetTime: local(0).slice(11, 16) }, slot };
+}
+
+function mockReservationApi({ slots, reserve }) {
+  const payloads = mockExternalFetch(200);
+  const baseFetch = global.fetch;
+  const api = { payloads, posts: [], open: [] };
+  global.fetch = async (url, options = {}) => {
+    const json = (data, status = 200) => new Response(JSON.stringify(data), { status });
+    if (String(url).includes('/info/reservationtimeslots')) return json(slots);
+    if (String(url).includes('/remote_auth/opentickets')) return json({ RESERVATIONS: api.open });
+    if (String(url).includes('/remote_auth/newreservation')) {
+      const body = JSON.parse(options.body);
+      api.posts.push({ ...body, authorization: options.headers.Authorization });
+      const book = () => api.open.push({
+        TICKET_DETAIL: { ticketId: 987654, number: 42, storeId: String(body.storeid), queueDate: body.date, start: body.time },
+        STORE_INFO: { name: '測試店' },
+      });
+      const { data, status } = reserve(book);
+      return json(data, status);
+    }
+    return baseFetch(url, options);
+  };
+  return api;
+}
+
+async function createAutoMonitor(sessionId, target, extra = {}) {
+  addSession(sessionId, `${sessionId}@example.com`);
+  const created = await request('POST', '/api/monitor', {
+    sessionId, storeid: 123, storeName: '測試店', ...target, ntfyTopic: 'auto-test', autoReserve: true, ...extra,
+  });
+  assert.equal(created.status, 200);
+  await settle();
+  return created.body.monitorId;
+}
+
+const settle = () => new Promise(resolve => setTimeout(resolve, 50));
+const e010 = { data: { code: 'E010' }, status: 500 };
+
+test('auto-reserve books the closest slot inside the window even while the store is closed', { concurrency: false }, async () => {
+  const { target, slot } = slotTarget();
+  const api = mockReservationApi({
+    slots: [slot(-30), slot(-15), slot(0, 'UNAVAILABLE'), slot(15), slot(30)],
+    reserve: book => { book(); return e010; },
+  });
+  const id = await createAutoMonitor('auto-ok', target, { earlyWindow: 10, lateWindow: 15 });
+  const monitor = monitors.get(id);
+
+  assert.equal(api.posts.length, 1);
+  assert.equal(api.posts[0].time, slot(15).start);
+  assert.equal(api.posts[0].authorization, 'Basic test');
+  assert.equal(monitor.status, 'reserved');
+  assert.equal(monitor.reservation.checkinCode, '7654');
+  assert.match(api.payloads.at(-1).title, /自動訂位成功/);
+  await removeMonitor(id);
+});
+
+test('auto-reserve ignores declined and out-of-window slots', { concurrency: false }, async () => {
+  const { target, slot } = slotTarget();
+  const api = mockReservationApi({ slots: [slot(-15), slot(15)], reserve: () => e010 });
+  const id = await createAutoMonitor('auto-skip', target, { earlyWindow: 10, lateWindow: 15, declinedSlots: [slot(15).start] });
+  assert.equal(api.posts.length, 0);
+  assert.equal(monitors.get(id).autoReserve, true);
+  await removeMonitor(id);
+});
+
+test('auto-reserve stops on an existing reservation and can be switched back on', { concurrency: false }, async () => {
+  const { target, slot } = slotTarget();
+  let blocked = true;
+  const api = mockReservationApi({
+    slots: [slot(0)],
+    reserve: book => {
+      if (blocked) return { data: { code: 'E052' }, status: 500 };
+      book();
+      return e010;
+    },
+  });
+  const id = await createAutoMonitor('auto-blocked', target);
+  assert.equal(monitors.get(id).autoReserve, false);
+  assert.equal(monitors.get(id).status, 'waiting');
+  assert.match(api.payloads.at(-1).title, /自動訂位已停止/);
+
+  blocked = false;
+  const patched = await request('PATCH', `/api/monitor/${id}`, { sessionId: 'auto-blocked', autoReserve: true });
+  assert.equal(patched.status, 200);
+  await settle();
+  assert.equal(monitors.get(id).status, 'reserved');
+  await removeMonitor(id);
+});
+
+test('a booking whose response was lost is recovered without booking twice', { concurrency: false }, async () => {
+  const { target, slot } = slotTarget();
+  const slots = [slot(0)];
+  const api = mockReservationApi({
+    slots,
+    reserve: book => { book(); slots[0].availability = 'UNAVAILABLE'; throw new Error('timeout'); },
+  });
+  const id = await createAutoMonitor('auto-lost', target);
+  assert.equal(monitors.get(id).status, 'waiting');
+
+  await request('PATCH', `/api/monitor/${id}`, { sessionId: 'auto-lost', autoReserve: true });
+  await settle();
+  assert.equal(api.posts.length, 1);
+  assert.equal(monitors.get(id).status, 'reserved');
+  await removeMonitor(id);
+});
+
+test('guest monitors cannot enable auto-reserve', { concurrency: false }, async () => {
+  mockExternalFetch(200);
+  const created = await request('POST', '/api/monitor', {
+    storeid: 123, storeName: '測試店', ...futureTarget(), ntfyTopic: 'guest-test', autoReserve: true,
+  }, { Authorization: `Bearer ${'a'.repeat(43)}` });
+  assert.equal(created.status, 403);
+});

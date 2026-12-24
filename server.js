@@ -16,6 +16,8 @@ const NTFY_TIMEOUT_MS = 10000;
 const SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 const MAX_MONITORS_PER_SESSION = 3;
 const MAX_MONITOR_LOGS = 100;
+const MAX_RESERVE_REJECTIONS = 3;
+const DONE_MONITOR_STATUSES = ['notified', 'reserved', 'failed', 'cancelled'];
 const MONITOR_STORE_CACHE_MS = 30000;
 const DB_PATH = process.env.SUSHIROAD_DB || path.join(__dirname, 'data', 'sushiroad.db.json');
 
@@ -212,6 +214,7 @@ function persistMonitor(m) {
     'monitorId', 'storeid', 'storeName', 'adult', 'child', 'targetDate', 'targetTime', 'ntfyTopic',
     'ownerType', 'ownerId', 'earlyWindow', 'lateWindow', 'pollInterval', 'targetAt',
     'status', 'lastWait', 'createdAt', 'logs',
+    'autoReserve', 'declinedSlots', 'pendingReservation', 'reserveRejections', 'reservation',
   ];
   db.monitors[m.monitorId] = Object.fromEntries(fields.map(field => [field, m[field]]));
   saveDb();
@@ -604,6 +607,65 @@ app.get('/api/stores/:id/timeslots', async (req, res) => {
 
 // --- Reservation ---
 
+async function findOpenReservation(auth, { storeid, date, time }) {
+  const check = await sushiroFetch(`/remote_auth/opentickets?region=${REGION}`, { headers: auth.headers });
+  if (check.status !== 200) throw new Error(`無法確認預約結果 (HTTP ${check.status})`);
+  const match = (check.data?.RESERVATIONS || []).find(r =>
+    r.TICKET_DETAIL?.storeId === String(storeid) &&
+    r.TICKET_DETAIL?.queueDate === date &&
+    r.TICKET_DETAIL?.start === time
+  );
+  if (!match) return null;
+  const detail = match.TICKET_DETAIL;
+  return {
+    success: true,
+    ticketId: detail.ticketId,
+    ticketNo: detail.number,
+    checkinCode: String(detail.ticketId).slice(-4),
+    waitTime: detail.wait,
+    storeName: match.STORE_INFO?.name,
+    storeid,
+    date: detail.queueDate,
+    time: detail.start,
+  };
+}
+
+// Returns the confirmed reservation, or null with the upstream response explaining why.
+async function submitReservation(auth, { storeid, adult, child, tabletype, date, time, end }) {
+  const guid = uuidv4();
+  const body = { storeid, adult, child, tabletype, guid, region: REGION, date, time };
+  if (end) body.end = end;
+
+  const result = await sushiroFetch('/remote_auth/newreservation', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...auth.headers },
+    body: JSON.stringify(body),
+  });
+
+  let reservation = null;
+  // Sushiro server bug: E010 even on success. Verify via opentickets.
+  if (result.data?.code === 'E010') {
+    const created = await findOpenReservation(auth, { storeid, date, time });
+    if (created) reservation = { ...created, guid };
+  } else if (result.data?.ticketId || result.data?.TICKET_DETAIL?.ticketId) {
+    const detail = result.data.TICKET_DETAIL || result.data;
+    reservation = {
+      success: true,
+      ticketId: detail.ticketId,
+      ticketNo: detail.number || detail.ticketNo,
+      checkinCode: String(detail.ticketId).slice(-4),
+      waitTime: detail.wait,
+      storeName: result.data.STORE_INFO?.name,
+      storeid,
+      date: detail.queueDate || date,
+      time: detail.start || time,
+      guid,
+    };
+  }
+  if (reservation) persistReservation(auth.accountKey, reservation);
+  return { status: result.status, data: result.data, guid, reservation };
+}
+
 app.post('/api/reservation', async (req, res) => {
   try {
     const { sessionId, storeid, adult = 2, child = 0, tabletype = 'T', date, time, end } = req.body;
@@ -614,63 +676,10 @@ app.post('/api/reservation', async (req, res) => {
     const auth = getSessionAuth(sessionId);
     if (!auth) return res.status(401).json({ error: 'Session expired' });
 
-    const guid = uuidv4();
-    const body = { storeid: sid, adult, child, tabletype, guid, region: REGION, date, time };
-    if (end) body.end = end;
-
-    const result = await sushiroFetch('/remote_auth/newreservation', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...auth.headers },
-      body: JSON.stringify(body),
-    });
-
-    // Sushiro server bug: E010 even on success. Verify via opentickets.
-    if (result.data?.code === 'E010') {
-      const check = await sushiroFetch(`/remote_auth/opentickets?region=${REGION}`, { headers: auth.headers });
-      const created = (check.data?.RESERVATIONS || []).find(r =>
-        r.TICKET_DETAIL?.storeId === String(sid) &&
-        r.TICKET_DETAIL?.queueDate === date &&
-        r.TICKET_DETAIL?.start === time
-      );
-      if (created) {
-        const reservation = {
-          success: true,
-          ticketId: created.TICKET_DETAIL.ticketId,
-          ticketNo: created.TICKET_DETAIL.number,
-          checkinCode: String(created.TICKET_DETAIL.ticketId).slice(-4),
-          waitTime: created.TICKET_DETAIL.wait,
-          storeName: created.STORE_INFO?.name,
-          storeid: sid,
-          date: created.TICKET_DETAIL.queueDate,
-          time: created.TICKET_DETAIL.start,
-          guid,
-        };
-        persistReservation(auth.accountKey, reservation);
-        return res.json(reservation);
-      }
-    }
-
-    if (result.data?.code === 'E052') {
-      return res.json({ error: '已有預約，請先取消', code: 'E052' });
-    }
-
-    const response = { ...result.data, guid };
-    if (response.ticketId || response.TICKET_DETAIL?.ticketId) {
-      const detail = response.TICKET_DETAIL || response;
-      persistReservation(auth.accountKey, {
-        success: true,
-        ticketId: detail.ticketId,
-        ticketNo: detail.number || detail.ticketNo,
-        checkinCode: String(detail.ticketId).slice(-4),
-        waitTime: detail.wait,
-        storeName: response.STORE_INFO?.name,
-        storeid: sid,
-        date: detail.queueDate || date,
-        time: detail.start || time,
-        guid,
-      });
-    }
-    res.json(response);
+    const result = await submitReservation(auth, { storeid: sid, adult, child, tabletype, date, time, end });
+    if (result.reservation) return res.json(result.reservation);
+    if (result.data?.code === 'E052') return res.json({ error: '已有預約，請先取消', code: 'E052' });
+    res.json({ ...result.data, guid: result.guid });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -782,7 +791,7 @@ app.post('/api/ticket/cancel', async (req, res) => {
 
 app.post('/api/monitor', async (req, res) => {
   try {
-    const { storeid, storeName, adult = 2, child = 0, targetDate, targetTime, ntfyTopic, pollInterval = 60, earlyWindow = 10, lateWindow = 5, sessionId } = req.body;
+    const { storeid, storeName, adult = 2, child = 0, targetDate, targetTime, ntfyTopic, pollInterval = 60, earlyWindow = 10, lateWindow = 5, autoReserve = false, declinedSlots = [], sessionId } = req.body;
     const owner = getMonitorOwner(req, sessionId);
     if (owner.error) return res.status(owner.error).json({ error: owner.message });
     if (owner.ownerType === 'guest' && !checkGuestMonitorRate(req.ip)) {
@@ -803,6 +812,12 @@ app.post('/api/monitor', async (req, res) => {
     }
     if (typeof storeName !== 'string' || storeName.length > 100) return res.status(400).json({ error: 'invalid storeName' });
     if (!validNtfyTopic(ntfyTopic)) return res.status(400).json({ error: 'invalid ntfyTopic (letters, numbers, underscore, hyphen; 1-64 chars)' });
+
+    if (typeof autoReserve !== 'boolean') return res.status(400).json({ error: 'invalid autoReserve' });
+    if (autoReserve && owner.ownerType !== 'account') return res.status(403).json({ error: '自動訂位需要登入壽司郎帳號' });
+    if (!Array.isArray(declinedSlots) || declinedSlots.length > 10 || !declinedSlots.every(t => typeof t === 'string' && /^\d{6}$/.test(t))) {
+      return res.status(400).json({ error: 'invalid declinedSlots' });
+    }
 
     // Account monitors share a quota across devices; guest monitors share it per device token.
     let ownerMonitors = 0;
@@ -842,6 +857,11 @@ app.post('/api/monitor', async (req, res) => {
       targetAt,
       status: 'waiting',
       lastWait: null,
+      autoReserve,
+      declinedSlots,
+      pendingReservation: null,
+      reserveRejections: 0,
+      reservation: null,
       isRunning: false,
       createdAt: new Date().toISOString(),
       logs: [],
@@ -855,7 +875,7 @@ app.post('/api/monitor', async (req, res) => {
     try {
       await sendNtfyNotification(monitor.ntfyTopic, {
         title: `壽司郎 ${monitor.storeName || `店號 ${monitor.storeid}`} - 監控已啟動`,
-        message: `📡 監控已成功啟動\n⏱️ 目標時間 ${monitor.targetDate} ${monitor.targetTime}\n🆔 監控 ID ${monitor.monitorId}\n🔔 Topic: ${monitor.ntfyTopic}`,
+        message: `📡 監控已成功啟動\n⏱️ 目標時間 ${monitor.targetDate} ${monitor.targetTime}\n${monitor.autoReserve ? '🤖 自動訂位：開啟\n' : ''}🆔 監控 ID ${monitor.monitorId}\n🔔 Topic: ${monitor.ntfyTopic}`,
         priority: 3,
         tags: ['sushi', 'satellite'],
       });
@@ -867,7 +887,7 @@ app.post('/api/monitor', async (req, res) => {
     persistMonitor(monitor);
     checkAndNotify(monitorId);
 
-    res.json({ monitorId, status: 'waiting', ntfyTopic: monitor.ntfyTopic, startNotificationSent });
+    res.json({ monitorId, status: 'waiting', ntfyTopic: monitor.ntfyTopic, startNotificationSent, autoReserve: monitor.autoReserve });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -884,6 +904,24 @@ app.get('/api/monitor/:id', (req, res) => {
   const owner = getMonitorOwner(req, req.query.sessionId);
   if (owner.error) return res.status(owner.error).json({ error: owner.message });
   if (!monitorBelongsTo(m, owner)) return res.status(404).json({ error: 'Not found' });
+  res.json(safeMonitor(m));
+});
+
+app.patch('/api/monitor/:id', (req, res) => {
+  const m = monitors.get(req.params.id);
+  if (!m) return res.status(404).json({ error: 'Not found' });
+  const owner = getMonitorOwner(req, req.body?.sessionId);
+  if (owner.error) return res.status(owner.error).json({ error: owner.message });
+  if (!monitorBelongsTo(m, owner)) return res.status(404).json({ error: 'Not found' });
+  const autoReserve = req.body?.autoReserve;
+  if (typeof autoReserve !== 'boolean') return res.status(400).json({ error: 'invalid autoReserve' });
+  if (autoReserve && owner.ownerType !== 'account') return res.status(403).json({ error: '自動訂位需要登入壽司郎帳號' });
+  if (DONE_MONITOR_STATUSES.includes(m.status)) return res.status(409).json({ error: '監控已結束' });
+  m.autoReserve = autoReserve;
+  m.reserveRejections = 0;
+  monitorLog(m, autoReserve ? '已開啟自動訂位' : '已關閉自動訂位');
+  persistMonitor(m);
+  if (autoReserve) checkAndNotify(m.monitorId);
   res.json(safeMonitor(m));
 });
 
@@ -936,14 +974,150 @@ async function getMonitorStores() {
   return monitorStoreCache.inFlight;
 }
 
+function monitorLog(m, message) {
+  const ts = new Date().toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Taipei' });
+  m.logs.push(`[${ts}] ${message}`);
+  if (m.logs.length > MAX_MONITOR_LOGS) m.logs.shift();
+}
+
+// Uses the most recent login, which holds the account's latest password.
+function getAccountAuth(ownerId) {
+  let latest = null;
+  for (const session of sessions.values()) {
+    if (session.expiresAt <= Date.now() || accountKey(session.email) !== ownerId) continue;
+    if (!latest || session.expiresAt > latest.expiresAt) latest = session;
+  }
+  return latest && { headers: { 'Authorization': `Basic ${latest.basicAuth}` }, session: latest, accountKey: ownerId };
+}
+
+function pickReservableSlot(m, slots) {
+  const now = Date.now();
+  return slots
+    .filter(s => s?.availability === 'AVAILABLE' && /^\d{8}$/.test(s.date) && /^\d{6}$/.test(s.start))
+    .map(s => ({
+      ...s,
+      startAt: targetTimestamp(s.date.replace(/(\d{4})(\d{2})(\d{2})/, '$1-$2-$3'), `${s.start.slice(0, 2)}:${s.start.slice(2, 4)}`),
+    }))
+    .filter(s => s.startAt !== null && s.startAt > now
+      && s.startAt >= m.targetAt - m.earlyWindow * 60000
+      && s.startAt <= m.targetAt + m.lateWindow * 60000
+      && !m.declinedSlots?.includes(s.start))
+    .sort((a, b) => Math.abs(a.startAt - m.targetAt) - Math.abs(b.startAt - m.targetAt))[0] || null;
+}
+
+async function notifyMonitor(m, notification) {
+  try {
+    await sendNtfyNotification(m.ntfyTopic, notification);
+  } catch (err) {
+    monitorLog(m, `ntfy 通知失敗: ${err.message}`);
+  }
+}
+
+async function completeAutoReserve(m, reservation) {
+  clearInterval(m.intervalId);
+  m.status = 'reserved';
+  m.reservation = reservation;
+  m.pendingReservation = null;
+  const time = `${reservation.time.slice(0, 2)}:${reservation.time.slice(2, 4)}`;
+  const date = reservation.date.replace(/(\d{4})(\d{2})(\d{2})/, '$1-$2-$3');
+  monitorLog(m, `自動訂位成功：${date} ${time}，報到代碼 ${reservation.checkinCode}`);
+  // Save before notifying so a restart can never book twice.
+  if (monitors.has(m.monitorId)) persistMonitor(m);
+  await notifyMonitor(m, {
+    title: `壽司郎 ${m.storeName} - 自動訂位成功！`,
+    message: `🎉 ${m.storeName}\n📅 ${date} ${time}\n👥 ${m.adult}大${m.child}小\n🎫 號碼牌 ${reservation.ticketNo ?? '---'}\n🔑 報到代碼 ${reservation.checkinCode}`,
+    priority: 5,
+    tags: ['sushi', 'tada'],
+  });
+}
+
+async function stopAutoReserve(m, reason) {
+  m.autoReserve = false;
+  monitorLog(m, `自動訂位已停止：${reason}`);
+  await notifyMonitor(m, {
+    title: `壽司郎 ${m.storeName} - 自動訂位已停止`,
+    message: `⚠️ ${reason}\n📡 等候時間監控仍會繼續。排除問題後，可在監控頁重新開啟自動訂位。`,
+    priority: 4,
+    tags: ['sushi', 'warning'],
+  });
+}
+
+// Returns true once the monitor holds a confirmed reservation.
+async function tryAutoReserve(m) {
+  if (!m.autoReserve && !m.pendingReservation) return false;
+  const auth = getAccountAuth(m.ownerId);
+  if (!auth) {
+    if (m.autoReserve) await stopAutoReserve(m, '帳號已登出，請重新登入');
+    return false;
+  }
+
+  // The previous attempt may have succeeded even though its response was lost.
+  if (m.pendingReservation) {
+    const existing = await findOpenReservation(auth, m.pendingReservation);
+    if (existing) {
+      persistReservation(auth.accountKey, existing);
+      await completeAutoReserve(m, existing);
+      return true;
+    }
+    m.pendingReservation = null;
+    if (!m.autoReserve) return false;
+  }
+
+  const qs = new URLSearchParams({ storeid: String(m.storeid), numpersons: String(m.adult + m.child), guid: uuidv4(), tabletype: 'T', region: REGION });
+  const slots = await sushiroFetch(`/info/reservationtimeslots?${qs}`);
+  if (!Array.isArray(slots.data)) throw new Error(`無法取得預約時段 (HTTP ${slots.status})`);
+  const slot = pickReservableSlot(m, slots.data);
+  if (!slot) return false;
+
+  // The monitor may have been cancelled or switched off while slots were loading.
+  if (!monitors.has(m.monitorId) || !m.autoReserve) return false;
+
+  const wanted = { storeid: m.storeid, date: slot.date, time: slot.start };
+  m.pendingReservation = wanted;
+  persistMonitor(m);
+  monitorLog(m, `發現可預約時段 ${slot.start.slice(0, 2)}:${slot.start.slice(2, 4)}，自動訂位中`);
+  const result = await submitReservation(auth, { ...wanted, adult: m.adult, child: m.child, tabletype: 'T', end: slot.end });
+  const reservation = result.reservation
+    || (result.data?.code === 'E052' ? await findOpenReservation(auth, wanted) : null);
+  if (reservation) {
+    await completeAutoReserve(m, reservation);
+    return true;
+  }
+
+  if (result.data?.code === 'E052') {
+    m.pendingReservation = null;
+    await stopAutoReserve(m, '帳號已有其他預約，請先取消');
+  } else if (result.status === 401) {
+    m.pendingReservation = null;
+    await stopAutoReserve(m, '帳號驗證失敗，請重新登入');
+  } else {
+    m.reserveRejections = (m.reserveRejections || 0) + 1;
+    const reason = result.data?.message || result.data?.code || `HTTP ${result.status}`;
+    monitorLog(m, `訂位未成功: ${reason}`);
+    if (m.reserveRejections >= MAX_RESERVE_REJECTIONS) await stopAutoReserve(m, `連續 ${MAX_RESERVE_REJECTIONS} 次訂位失敗 (${reason})`);
+  }
+  return false;
+}
+
 async function checkAndNotify(monitorId) {
   const m = monitors.get(monitorId);
-  if (!m || m.status === 'notified' || m.status === 'failed' || m.status === 'cancelled') {
+  if (!m || DONE_MONITOR_STATUSES.includes(m.status)) {
     if (m?.intervalId) clearInterval(m.intervalId);
     return;
   }
   if (m.isRunning) return;
   m.isRunning = true;
+
+  // Slots can open while the store is closed, so this runs before the wait-time check.
+  try {
+    if (await tryAutoReserve(m)) {
+      m.isRunning = false;
+      if (monitors.has(monitorId)) persistMonitor(m);
+      return;
+    }
+  } catch (err) {
+    monitorLog(m, `自動訂位檢查失敗: ${err.message}`);
+  }
 
   const now = new Date();
   const taipeiNow = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Taipei' }));
@@ -1043,7 +1217,7 @@ const cleanupInterval = setInterval(() => {
     if (session.expiresAt < now) deleteSessionByStorageKey(storageKey);
   }
   for (const [id, m] of monitors) {
-    if (new Date(m.createdAt).getTime() < now - 12 * 3600 * 1000 && ['notified', 'failed', 'cancelled'].includes(m.status)) {
+    if (new Date(m.createdAt).getTime() < now - 12 * 3600 * 1000 && DONE_MONITOR_STATUSES.includes(m.status)) {
       clearInterval(m.intervalId);
       monitors.delete(id);
       deletePersistedMonitor(id);
@@ -1067,7 +1241,7 @@ function restorePersistedMonitors() {
       continue;
     }
 
-    let isDone = ['notified', 'failed', 'cancelled'].includes(record.status);
+    let isDone = DONE_MONITOR_STATUSES.includes(record.status);
     const createdAt = new Date(record.createdAt).getTime();
     if (isDone && Number.isFinite(createdAt) && createdAt < now - 12 * 3600 * 1000) {
       delete db.monitors[id];
