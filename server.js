@@ -1312,7 +1312,7 @@ async function completeAutoTicket(m, ticket) {
   const stopped = stopSameMealMonitors(m);
   await notifyMonitor(m, {
     title: `壽司郎 ${m.storeName} - 已自動抽號！`,
-    message: `🎟️ ${m.storeName}\n🔢 號碼 ${ticket.ticketNo}\n🔑 報到代碼 ${ticket.checkinCode}\n⏱️ 預估等候 ${ticket.wait ?? '?'} 分\n👥 ${m.adult}大${m.child}小\n\n叫號前請抵達店內帶位台輸入報到代碼。如不前往，請到「紀錄」頁取消。${stopped}`,
+    message: `🎟️ ${m.storeName}\n🔢 號碼 ${ticket.ticketNo}\n🔑 報到代碼 ${ticket.checkinCode}\n⏱️ 預估等候 ${ticket.wait ?? '?'} 分\n👥 ${m.adult}大${m.child}小\n\n叫號前請抵達店內帶位台輸入報到代碼。如不前往，請到「監控」或「紀錄」頁按「取消號碼」。${stopped}`,
     priority: 5,
     tags: ['sushi', 'ticket'],
   });

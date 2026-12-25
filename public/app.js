@@ -1211,7 +1211,8 @@ async function cancelReservation(ticketId, storeid, label = '預約') {
   if (!state.sessionId || !ticketId) return;
   if (!confirm(`取消${label}？`)) return;
   await requestTicketCancel(ticketId, storeid);
-  renderHistory();
+  if (state.activeTab === 'monitor') renderMonitor();
+  else renderHistory();
 }
 
 // ==================== Monitor Page ====================
@@ -1225,6 +1226,8 @@ async function renderMonitor() {
       const texts = { waiting:'等待開門', monitoring:'監控中', reserved:'已自動訂位', ticketed:'已自動抽號', notified:'已通知', failed:'失敗', cancelled:'已取消' };
       const active = m.status === 'monitoring' || m.status === 'waiting';
       const canAutoReserve = active && m._ownerMode === 'account';
+      const booking = m.status === 'ticketed' ? m.ticket : m.status === 'reserved' ? m.reservation : null;
+      const bookingLabel = m.status === 'ticketed' ? '號碼' : '預約';
       html += `<div class="monitor-card">
         <div class="m-header"><span class="m-store">${esc(m.storeName)}</span><span>${icons[m.status]||''} ${texts[m.status]||m.status}</span></div>
         <div class="m-grid">
@@ -1234,13 +1237,13 @@ async function renderMonitor() {
         ${canAutoReserve ? `<div class="m-topic"><span>自動抽號(立即前往)</span><span class="m-topic-value">${m.autoTicket ? '🎟️ 開啟' : '關閉'}</span></div>
         <div class="m-topic"><span>自動訂位</span><span class="m-topic-value">${m.autoReserve ? `🤖 開啟（早 ${esc(m.earlyWindow)} 分～晚 ${esc(m.lateWindow)} 分）` : '關閉'}</span></div>` : ''}
         ${m.ticket && m.status === 'ticketed' ? `<div class="m-topic"><span>號碼 ${esc(m.ticket.ticketNo)}｜報到代碼</span><span class="m-topic-value">${esc(m.ticket.checkinCode)}</span></div>
-        <div class="m-updated">預估等候 ${esc(m.ticket.wait)} 分，如不前往請到「紀錄」頁取消</div>` : ''}
+        <div class="m-updated">預估等候 ${esc(m.ticket.wait)} 分，如不前往請按「取消號碼」</div>` : ''}
         ${m.reservation && m.status === 'reserved' ? `<div class="m-topic"><span>${esc(m.reservation.time.replace(/(\d{2})(\d{2})\d{2}/, '$1:$2'))} 報到代碼</span><span class="m-topic-value">${esc(m.reservation.checkinCode)}</span></div>
-        <div class="m-updated">如需取消預約，請到「紀錄」頁</div>` : ''}
+        <div class="m-updated">如需取消，請按「取消預約」</div>` : ''}
         <div class="m-topic"><span>通知 Topic</span><span class="m-topic-value">ntfy.sh/${esc(m.ntfyTopic || '未提供')}</span></div>
         ${m.logs && m.logs.length ? `<div class="logs" style="margin-top:10px;max-height:100px">${m.logs.slice(-3).map(l=>`<div class="log-entry">${esc(l)}</div>`).join('')}</div>` : ''}
         <div class="m-updated">${new Date().toLocaleTimeString('zh-TW')} 更新</div>
-        <div class="m-actions">${canAutoReserve ? `<button class="btn btn-secondary btn-sm" onclick="setAutoFeature('${escJs(m.monitorId)}','autoTicket',${!m.autoTicket})">${m.autoTicket ? '關閉自動抽號' : '開啟自動抽號'}</button> <button class="btn btn-secondary btn-sm" onclick="setAutoFeature('${escJs(m.monitorId)}','autoReserve',${!m.autoReserve})">${m.autoReserve ? '關閉自動訂位' : '開啟自動訂位'}</button> ` : ''}<button class="btn btn-danger btn-sm" onclick="cancelMonitor('${escJs(m.monitorId)}','${escJs(m._ownerMode)}')">${active ? '取消監控' : '刪除'}</button></div>
+        <div class="m-actions">${canAutoReserve ? `<button class="btn btn-secondary btn-sm" onclick="setAutoFeature('${escJs(m.monitorId)}','autoTicket',${!m.autoTicket})">${m.autoTicket ? '關閉自動抽號' : '開啟自動抽號'}</button> <button class="btn btn-secondary btn-sm" onclick="setAutoFeature('${escJs(m.monitorId)}','autoReserve',${!m.autoReserve})">${m.autoReserve ? '關閉自動訂位' : '開啟自動訂位'}</button> ` : ''}${booking ? `<button class="btn btn-danger btn-sm" onclick="cancelReservation('${escJs(booking.ticketId)}','${escJs(m.storeid)}','${bookingLabel}')">取消${bookingLabel}</button> ` : ''}<button class="btn ${booking ? 'btn-secondary' : 'btn-danger'} btn-sm" onclick="cancelMonitor('${escJs(m.monitorId)}','${escJs(m._ownerMode)}','${booking ? bookingLabel : ''}')">${active ? '取消監控' : booking ? '刪除監控' : '刪除'}</button></div>
       </div>`;
     }
     $('#monitor-list').innerHTML = html;
@@ -1260,7 +1263,8 @@ async function setAutoFeature(id, key, value) {
   renderMonitor();
 }
 
-async function cancelMonitor(id, ownerMode = state.sessionId ? 'account' : 'guest') {
+async function cancelMonitor(id, ownerMode = state.sessionId ? 'account' : 'guest', bookingLabel = '') {
+  if (bookingLabel && !confirm(`刪除監控不會取消${bookingLabel}，${bookingLabel}仍然有效。\n如不前往，請改按「取消${bookingLabel}」。\n\n仍要刪除監控？`)) return;
   const owner = ownerMode === 'account'
     ? { mode: 'account', sessionId: state.sessionId }
     : { mode: 'guest', token: getSavedGuestToken() };

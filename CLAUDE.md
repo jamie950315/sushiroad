@@ -39,6 +39,7 @@ No build step. Tests run with Node's built-in test runner. Static files are serv
 - Account monitors carry `autoTicket`: when the monitor hits the optimal moment (the same condition that otherwise notifies "go take a ticket"), it calls newticket automatically and pushes the ticket number + check-in code. `pendingTicket` is persisted before the POST and reconciled via `/remote/opentickets?guid=` so a lost response or restart never takes two tickets. Status becomes `ticketed`.
 - A rejected attempt is retried on the next poll, up to 3 times; if the next poll would miss the window, or retrying is pointless, the user is notified to take a ticket manually and the monitor ends.
 - Taken tickets are stored in `db.tickets` and listed on the history tab through `GET /api/tickets`. `POST /api/ticket/cancel` picks `/remote/cancel` (go-now) or `/remote_auth/cancel` (reservation), and reports success only on `SUCCESS` or when the item is gone from the live list.
+- Deleting a monitor never cancels its ticket or reservation. The monitor card therefore has its own cancel button for the booking, and deleting such a monitor asks for confirmation first
 - Check-in code = last 4 digits of `ticketId`. Cancel a go-now ticket via `/remote/cancel` with `{ticketId, guid, storeid, region}`.
 
 ### Reservation Flow (預約 / go-later)
